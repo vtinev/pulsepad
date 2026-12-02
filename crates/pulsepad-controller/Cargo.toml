@@ -1,0 +1,9 @@
+[package]
+name = "pulsepad-controller"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+pulsepad-core = { path = "../pulsepad-core" }
+crc32fast = "1"
