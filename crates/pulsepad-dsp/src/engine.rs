@@ -36,6 +36,10 @@ pub enum EngineCommand {
     /// Swap parameter values only: NO note flush, pad blocking, synth panic or drone reset.
     /// For live knob edits of the current preset; the old preset is reclaimed off-thread.
     UpdateParams(Box<Preset>),
+    /// Same audio-side effect as the controller panic chord: release held notes (NoteOffs +
+    /// AllNotesOff), ramp voices out, flush delay/reverb tails, drone stays off until the next
+    /// `LoadPreset`. Allocation-free.
+    Panic,
 }
 
 /// Objects returned from the audio thread to be dropped elsewhere.
@@ -183,8 +187,8 @@ impl AudioEngine {
         old
     }
 
-    fn after_preset_change(&mut self) {
-        // Compact unsent events, then queue the router flush behind them.
+    /// Compact unsent events, then queue the router's release-all flush behind them.
+    fn queue_release_all(&mut self) {
         if self.pending_pos > 0 {
             self.pending.copy_within(self.pending_pos..self.pending_n, 0);
             self.pending_n -= self.pending_pos;
@@ -192,6 +196,19 @@ impl AudioEngine {
         }
         let w = self.router.release_all(&mut self.pending[self.pending_n..]);
         self.pending_n += w;
+    }
+
+    /// Audio-side panic shared by the controller chord and `EngineCommand::Panic`.
+    fn silence_everything(&mut self) {
+        self.synth.panic();
+        self.sampler.silence();
+        self.silence_voices_state();
+        self.drone_enabled = false;
+        self.flush_left = self.fade_total;
+    }
+
+    fn after_preset_change(&mut self) {
+        self.queue_release_all();
         self.router.block_held_pads(self.last_buttons);
         self.synth.panic();
         self.sampler.silence();
@@ -251,6 +268,11 @@ impl AudioEngine {
                 Ok(EngineCommand::UpdateParams(new)) => {
                     let old = std::mem::replace(&mut self.preset, new);
                     Self::reclaim(&mut self.reclaim_tx, old, Reclaimed::Preset);
+                }
+                Ok(EngineCommand::Panic) => {
+                    self.queue_release_all();
+                    self.router.block_held_pads(self.last_buttons);
+                    self.silence_everything();
                 }
                 Err(_) => break,
             }
@@ -338,11 +360,7 @@ impl AudioEngine {
         if frame.panic_triggered {
             // Same audio-side work as a preset switch: ramp voices out, forget held notes and
             // flush delay/reverb tails behind a de-click ramp. Drone stays off until a preset load.
-            self.synth.panic();
-            self.sampler.silence();
-            self.silence_voices_state();
-            self.drone_enabled = false;
-            self.flush_left = self.fade_total;
+            self.silence_everything();
         }
 
         if !muted && self.drone_enabled && !self.drone_on && !self.synth.is_panicking() {
@@ -919,6 +937,45 @@ mod tests {
             max = max.max(peak(&o));
         }
         assert!(max > 0.005);
+    }
+
+    #[test]
+    fn panic_command_matches_chord_panic_drone_fx_tail_and_notes() {
+        let (mut e, _rx) = engine();
+        let mut cmd = e.command_producer().unwrap();
+        let _reclaim = e.reclaim_consumer().unwrap();
+        e.load_preset(factory_presets()[2].clone()); // 03 drone + delay
+        let mut o = Out::new();
+        let mut s = snap();
+        s.set_button(ControlId::Cross, true);
+        let mut max = 0.0f32;
+        for _ in 0..150 {
+            block(&mut e, &s, &mut o);
+            max = max.max(peak(&o));
+        }
+        assert!(max > 0.005, "audible {max}");
+        cmd.push(EngineCommand::Panic).ok().unwrap();
+        let mut events = Vec::new();
+        let (_, ev) = block(&mut e, &s, &mut o);
+        events.extend(ev);
+        for _ in 0..20 {
+            let (_, ev) = block(&mut e, &s, &mut o);
+            events.extend(ev);
+        }
+        assert!(
+            events.iter().any(|x| matches!(x, MidiEvent::AllNotesOff { .. })),
+            "notes released: {events:?}"
+        );
+        for _ in 0..300 {
+            let (t, _) = block(&mut e, &s, &mut o);
+            assert!(peak(&o) < 1e-3, "not silent after Panic: {}", peak(&o));
+            assert_eq!(t.voice_mask, 0);
+        }
+        s = snap();
+        for _ in 0..100 {
+            block(&mut e, &s, &mut o);
+            assert!(peak(&o) < 1e-3, "drone restarted or FX tail returned");
+        }
     }
 
     #[test]
