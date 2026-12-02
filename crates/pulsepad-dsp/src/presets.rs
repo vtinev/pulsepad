@@ -171,6 +171,7 @@ pub fn factory_presets() -> Vec<Preset> {
             ]),
             pads: pads([57, 60, 62, 64, 67, 69, 72, 74], [Y; 8]),
             lightbar_rgb: [60, 160, 255],
+            output_gain: 6.0,
             ..base.clone()
         },
         // 04 Full 8-pad sample kit, shake stutter + touch crush.
@@ -295,6 +296,7 @@ pub fn factory_presets() -> Vec<Preset> {
             },
             lightbar_rgb: [255, 150, 20],
             lightbar_breathe: true,
+            output_gain: 2.0,
             ..base.clone()
         },
         // 07 Internal audio muted: controller -> MIDI only.

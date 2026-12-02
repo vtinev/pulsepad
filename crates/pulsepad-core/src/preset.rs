@@ -200,6 +200,17 @@ pub struct Preset {
     pub lightbar_rgb: [u8; 3],
     /// Slow breathing on top of the audio-reactive level.
     pub lightbar_breathe: bool,
+    /// Linear gain on the internal mix before the master FX (0..=8, default 1).
+    pub output_gain: f32,
+}
+
+/// `output_gain` made safe: NaN/inf become 1, then clamp to `0..=8`.
+pub fn sanitize_output_gain(g: f32) -> f32 {
+    if g.is_finite() {
+        g.clamp(0.0, 8.0)
+    } else {
+        1.0
+    }
 }
 
 pub fn default_pad(i: usize) -> PadConfig {
@@ -220,6 +231,7 @@ impl Preset {
             let i = self.pads.len();
             self.pads.push(default_pad(i));
         }
+        self.output_gain = sanitize_output_gain(self.output_gain);
         self
     }
 
@@ -248,6 +260,7 @@ impl Default for Preset {
             r2_trigger: TriggerProfile::Off,
             lightbar_rgb: default_lightbar(),
             lightbar_breathe: false,
+            output_gain: 1.0,
         }
     }
 }
@@ -297,6 +310,21 @@ mod tests {
         obj.insert("synth".into(), synth.into());
         let p: Preset = serde_json::from_value(obj.into()).unwrap();
         assert_eq!(p, Preset::default());
+    }
+
+    #[test]
+    fn old_preset_without_output_gain_loads_as_1() {
+        let json = serde_json::to_value(Preset::default()).unwrap();
+        let mut obj = json.as_object().unwrap().clone();
+        obj.remove("output_gain");
+        let p: Preset = serde_json::from_value(obj.into()).unwrap();
+        assert_eq!(p.output_gain, 1.0);
+        let mut bad = Preset::default();
+        bad.output_gain = f32::NAN;
+        assert_eq!(bad.normalized().output_gain, 1.0);
+        let mut big = Preset::default();
+        big.output_gain = 100.0;
+        assert_eq!(big.normalized().output_gain, 8.0);
     }
 
     #[test]

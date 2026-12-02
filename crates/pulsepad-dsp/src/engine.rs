@@ -488,6 +488,7 @@ impl AudioEngine {
                 + 12.0 * mv(ModTarget::Pitch),
         };
         let pan = mv(ModTarget::Pan).clamp(-1.0, 1.0);
+        let gain = pulsepad_core::sanitize_output_gain(p.output_gain);
         self.synth.set_pitch_ratio(2f32.powf(mv(ModTarget::Pitch)));
 
         let (mut sum_sq, mut peak, mut lp_peak) = (0.0f32, 0.0f32, 0.0f32);
@@ -501,7 +502,7 @@ impl AudioEngine {
                 } else {
                     r *= 1.0 + pan;
                 }
-                let (mut ol, mut or) = self.fx.process_stereo(l, r, &filter_p, &fx_p);
+                let (mut ol, mut or) = self.fx.process_stereo(l * gain, r * gain, &filter_p, &fx_p);
                 if muted {
                     let g = self.fade_left as f32 / self.fade_total as f32;
                     self.fade_left = self.fade_left.saturating_sub(1);
@@ -1352,6 +1353,41 @@ mod tests {
             let (t, ev) = block(&mut e, &snap(), &mut o);
             assert_eq!(notes(&ev).0, 0);
             assert_eq!(t.pad_mask, 0);
+        }
+    }
+
+    /// Presets 01-06 with Cross held (sampler pads retriggered every 0.5 s) reach a usable level.
+    #[test]
+    fn factory_presets_are_audible() {
+        let presets = factory_presets();
+        let blocks = (6.0 * SR) as usize / BLOCK;
+        let tail = (2.0 * SR) as usize / BLOCK;
+        let retrig = (0.5 * SR) as usize / BLOCK;
+        let mut report = Vec::new();
+        for (idx, p) in presets.iter().take(6).enumerate() {
+            let (mut e, mut rx) = engine();
+            e.load_preset(p.clone());
+            let sampler = p.pads[0].role == pulsepad_core::PadRole::Sampler;
+            let mut o = Out::new();
+            let mut pk = 0.0f32;
+            for b in 0..blocks {
+                let mut s = snap();
+                // One released block before each retrigger of a sampler pad.
+                let gap = sampler && b % retrig == retrig - 1;
+                s.set_button(ControlId::Cross, !gap);
+                block(&mut e, &s, &mut o);
+                while rx.pop().is_ok() {}
+                if b >= blocks - tail {
+                    pk = pk.max(peak(&o));
+                }
+            }
+            report.push((idx + 1, pk));
+        }
+        for &(n, pk) in &report {
+            assert!(
+                (0.15..=0.97).contains(&pk),
+                "preset {n:02} peak {pk}: {report:?}"
+            );
         }
     }
 }
