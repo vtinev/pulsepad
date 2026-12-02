@@ -149,6 +149,49 @@ pub fn choose_stream_config(caps: &OutputCaps, cfg: &AudioConfig) -> Option<Stre
     })
 }
 
+/// Runtime stream errors, reported from the backend's error callback without allocating:
+/// a code in an atomic, turned into text by the host thread via [`ErrorFlag::take`].
+#[derive(Clone, Default)]
+pub struct ErrorFlag(Arc<AtomicU32>);
+
+impl ErrorFlag {
+    pub const DEVICE_LOST: u32 = 1;
+    pub const STREAM_INVALIDATED: u32 = 2;
+    pub const UNDERRUN: u32 = 3;
+    pub const OTHER: u32 = 4;
+
+    /// Lock-free and allocation-free; keeps the most severe (lowest) pending code.
+    pub fn report(&self, code: u32) {
+        let mut cur = self.0.load(Ordering::Relaxed);
+        while cur == 0 || code < cur {
+            match self
+                .0
+                .compare_exchange_weak(cur, code, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => break,
+                Err(c) => cur = c,
+            }
+        }
+    }
+
+    pub fn message(code: u32) -> &'static str {
+        match code {
+            Self::DEVICE_LOST => "audio: output device disconnected (pick another device)",
+            Self::STREAM_INVALIDATED => "audio: stream invalidated (reselect the output device)",
+            Self::UNDERRUN => "audio: buffer underrun (try a larger buffer size)",
+            _ => "audio: stream error",
+        }
+    }
+
+    /// Take (and clear) the pending error text.
+    pub fn take(&self) -> Option<String> {
+        match self.0.swap(0, Ordering::Relaxed) {
+            0 => None,
+            c => Some(Self::message(c).to_string()),
+        }
+    }
+}
+
 /// What a backend actually opened.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StreamInfo {
@@ -316,6 +359,10 @@ pub trait AudioBackend {
     /// rate and start streaming it.
     fn open(&mut self, cfg: &AudioConfig, build: CoreBuilder<'_>) -> Result<StreamInfo, String>;
     fn close(&mut self);
+    /// Pending runtime stream error (device unplugged, underrun, ...), if any.
+    fn take_error(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Owns a backend and the active config; supports live restart on device / buffer changes.
@@ -381,6 +428,9 @@ impl AudioHost {
     pub fn devices(&self) -> Vec<String> {
         self.backend.output_devices()
     }
+    pub fn take_error(&self) -> Option<String> {
+        self.backend.take_error()
+    }
     pub fn config(&self) -> &AudioConfig {
         &self.config
     }
@@ -394,11 +444,13 @@ impl AudioHost {
 pub struct NullBackend {
     slot: Arc<Mutex<Option<(AudioCore, StreamInfo)>>>,
     caps: OutputCaps,
+    errors: ErrorFlag,
 }
 
 #[derive(Clone)]
 pub struct NullHandle {
     slot: Arc<Mutex<Option<(AudioCore, StreamInfo)>>>,
+    errors: ErrorFlag,
 }
 
 impl NullHandle {
@@ -410,6 +462,10 @@ impl NullHandle {
         let mut out = vec![0.0; frames * ch];
         core.render(&mut out, ch);
         Some(out)
+    }
+    /// Simulate a runtime stream error (as a cpal error callback would).
+    pub fn inject_error(&self, code: u32) {
+        self.errors.report(code);
     }
     pub fn info(&self) -> Option<StreamInfo> {
         self.slot.lock().ok()?.as_ref().map(|(_, i)| i.clone())
@@ -433,12 +489,14 @@ impl NullBackend {
             default_sample_rate: PREFERRED_SAMPLE_RATE,
             default_channels: 2,
         };
+        let errors = ErrorFlag::default();
         (
             Self {
                 slot: slot.clone(),
                 caps,
+                errors: errors.clone(),
             },
-            NullHandle { slot },
+            NullHandle { slot, errors },
         )
     }
 }
@@ -468,6 +526,9 @@ impl AudioBackend for NullBackend {
             *g = None;
         }
     }
+    fn take_error(&self) -> Option<String> {
+        self.errors.take()
+    }
 }
 
 #[cfg(feature = "audio")]
@@ -487,6 +548,7 @@ mod cpal_backend {
     pub struct CpalBackend {
         host: cpal::Host,
         stream: Option<Stream>,
+        errors: ErrorFlag,
     }
 
     impl CpalBackend {
@@ -494,6 +556,7 @@ mod cpal_backend {
             Self {
                 host: cpal::default_host(),
                 stream: None,
+                errors: ErrorFlag::default(),
             }
         }
 
@@ -545,10 +608,20 @@ mod cpal_backend {
             })
         }
 
+        fn error_code(e: &cpal::StreamError) -> u32 {
+            match e {
+                cpal::StreamError::DeviceNotAvailable => ErrorFlag::DEVICE_LOST,
+                cpal::StreamError::StreamInvalidated => ErrorFlag::STREAM_INVALIDATED,
+                cpal::StreamError::BufferUnderrun => ErrorFlag::UNDERRUN,
+                _ => ErrorFlag::OTHER,
+            }
+        }
+
         fn build_stream(
             device: &cpal::Device,
             choice: &StreamChoice,
             core: AudioCore,
+            errors: ErrorFlag,
         ) -> Result<Stream, String> {
             let config = StreamConfig {
                 channels: choice.channels,
@@ -559,9 +632,9 @@ mod cpal_backend {
                 },
             };
             match choice.format {
-                SampleKind::F32 => Self::build_f32(device, &config, core),
-                SampleKind::I16 => Self::build_converted::<i16>(device, &config, core),
-                SampleKind::U16 => Self::build_converted::<u16>(device, &config, core),
+                SampleKind::F32 => Self::build_f32(device, &config, core, errors),
+                SampleKind::I16 => Self::build_converted::<i16>(device, &config, core, errors),
+                SampleKind::U16 => Self::build_converted::<u16>(device, &config, core, errors),
             }
         }
 
@@ -569,13 +642,14 @@ mod cpal_backend {
             device: &cpal::Device,
             config: &StreamConfig,
             mut core: AudioCore,
+            errors: ErrorFlag,
         ) -> Result<Stream, String> {
             let ch = config.channels as usize;
             device
                 .build_output_stream::<f32, _, _>(
                     config,
                     move |data: &mut [f32], _| core.render(data, ch),
-                    |e| eprintln!("[pulsepad] audio stream error: {e}"),
+                    move |e| errors.report(Self::error_code(&e)),
                     None,
                 )
                 .map_err(|e| e.to_string())
@@ -586,6 +660,7 @@ mod cpal_backend {
             device: &cpal::Device,
             config: &StreamConfig,
             mut core: AudioCore,
+            errors: ErrorFlag,
         ) -> Result<Stream, String>
         where
             T: SizedSample + FromSample<f32> + Send + 'static,
@@ -612,7 +687,7 @@ mod cpal_backend {
                             off += k;
                         }
                     },
-                    |e| eprintln!("[pulsepad] audio stream error: {e}"),
+                    move |e| errors.report(Self::error_code(&e)),
                     None,
                 )
                 .map_err(|e| e.to_string())
@@ -642,7 +717,7 @@ mod cpal_backend {
             let mut attempt = choice;
             let stream = loop {
                 let core = build(attempt.sample_rate);
-                match Self::build_stream(device, &attempt, core) {
+                match Self::build_stream(device, &attempt, core, self.errors.clone()) {
                     Ok(s) => break s,
                     Err(e) if attempt.buffer != BufferChoice::Default => {
                         eprintln!(
@@ -668,6 +743,10 @@ mod cpal_backend {
 
         fn close(&mut self) {
             self.stream = None;
+        }
+
+        fn take_error(&self) -> Option<String> {
+            self.errors.take()
         }
     }
 }

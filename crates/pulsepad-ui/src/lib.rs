@@ -115,6 +115,13 @@ impl PulsePadUi {
             })
             .response
             .rect;
+        if panels::status_line_visible(&mut self.local, &state.status, std::time::Instant::now()) {
+            Panel::top("status")
+                .frame(module_frame(false))
+                .show_inside(ui, |ui| {
+                    panels::status_line(ui, &mut self.local, &state.status);
+                });
+        }
         if panels::udev_banner_visible(state.permission_hint, self.local.udev_dismissed) {
             Panel::top("udev")
                 .frame(module_frame(true))

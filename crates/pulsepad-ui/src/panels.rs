@@ -14,6 +14,9 @@ use std::collections::HashMap;
 pub struct UiLocal {
     pub selected_control: Option<ControlId>,
     pub udev_dismissed: bool,
+    pub status_text: String,
+    pub status_since: Option<std::time::Instant>,
+    pub status_dismissed: bool,
     pub curves: HashMap<ControlId, CurveKind>,
     pub deadzone: HashMap<ControlId, f32>,
     pub smoothing_ms: HashMap<ControlId, f32>,
@@ -387,6 +390,36 @@ pub fn udev_banner(ui: &mut Ui, local: &mut UiLocal, hint: PermissionHint) {
         }
         if ui.small_button("x").on_hover_text("Dismiss").clicked() {
             local.udev_dismissed = true;
+        }
+    });
+}
+
+/// How long a status line stays visible after it first appears.
+pub const STATUS_VISIBLE_FOR: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Tracks the host status text: a new text re-arms the line; it hides when dismissed, empty, or
+/// older than [`STATUS_VISIBLE_FOR`].
+pub fn status_line_visible(local: &mut UiLocal, status: &str, now: std::time::Instant) -> bool {
+    if status.is_empty() {
+        local.status_text.clear();
+        local.status_since = None;
+        return false;
+    }
+    if local.status_text != status {
+        local.status_text = status.to_string();
+        local.status_since = Some(now);
+        local.status_dismissed = false;
+    }
+    let since = local.status_since.unwrap_or(now);
+    !local.status_dismissed && now.saturating_duration_since(since) < STATUS_VISIBLE_FOR
+}
+
+/// Neutral (non-amber) status / error line with a dismiss button.
+pub fn status_line(ui: &mut Ui, local: &mut UiLocal, status: &str) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(status).color(WARN_TEXT));
+        if ui.small_button("x").on_hover_text("Dismiss").clicked() {
+            local.status_dismissed = true;
         }
     });
 }
@@ -1053,6 +1086,32 @@ mod tests {
         assert!(udev_banner_visible(h, false));
         assert!(!udev_banner_visible(h, true));
         assert!(!udev_banner_visible(PermissionHint::None, false));
+    }
+
+    #[test]
+    fn status_line_shows_then_fades_and_can_be_dismissed() {
+        use std::time::{Duration, Instant};
+        let mut l = UiLocal::default();
+        let t0 = Instant::now();
+        assert!(!status_line_visible(&mut l, "", t0));
+        assert!(status_line_visible(&mut l, "audio: no device", t0));
+        assert!(status_line_visible(
+            &mut l,
+            "audio: no device",
+            t0 + Duration::from_secs(5)
+        ));
+        assert!(!status_line_visible(
+            &mut l,
+            "audio: no device",
+            t0 + STATUS_VISIBLE_FOR
+        ));
+        // a new message re-arms the line
+        let t1 = t0 + Duration::from_secs(30);
+        assert!(status_line_visible(&mut l, "wav: bad file", t1));
+        l.status_dismissed = true;
+        assert!(!status_line_visible(&mut l, "wav: bad file", t1));
+        assert!(!status_line_visible(&mut l, "", t1));
+        assert!(status_line_visible(&mut l, "wav: bad file", t1));
     }
 
     #[test]

@@ -56,6 +56,7 @@ pub struct HostApp {
     forwarded_output: Option<pulsepad_core::OutputCommand>,
     peak: (f32, f32),
     status: String,
+    last_midi_err: String,
     view: UiViewState,
 }
 
@@ -104,6 +105,7 @@ impl HostApp {
             forwarded_output: None,
             peak: (0.0, 0.0),
             status: String::new(),
+            last_midi_err: String::new(),
             view: UiViewState::default(),
         };
         if let Err(e) = app.open_audio() {
@@ -169,7 +171,9 @@ impl HostApp {
                 self.telemetry_rx = Some(h.telemetry_rx);
                 self.meters = Some(h.meters);
                 self.worker.attach(h.feed);
-                // Samples loaded earlier belong to the old engine: reload at the new rate.
+                // Samples loaded earlier belong to the old engine: drop in-flight loads and
+                // reload at the new rate.
+                self.loader.invalidate_all();
                 for (pad, path) in self.pad_paths.clone() {
                     self.loader.request(pad, path, self.sample_rate);
                 }
@@ -196,17 +200,34 @@ impl HostApp {
     }
 
     fn queue(&mut self, cmd: EngineCommand) {
-        if matches!(cmd, EngineCommand::LoadPreset(_)) {
-            // A newer preset supersedes any not-yet-delivered one.
-            self.pending
-                .retain(|c| !matches!(c, EngineCommand::LoadPreset(_)));
+        match cmd {
+            // A full preset load carries every edit made so far: it supersedes anything pending.
+            EngineCommand::LoadPreset(_) => self.pending.retain(|c| {
+                !matches!(
+                    c,
+                    EngineCommand::LoadPreset(_) | EngineCommand::UpdateParams(_)
+                )
+            }),
+            // Only the newest parameter set matters.
+            EngineCommand::UpdateParams(_) => self
+                .pending
+                .retain(|c| !matches!(c, EngineCommand::UpdateParams(_))),
+            _ => {}
         }
         self.pending.push_back(cmd);
     }
 
+    /// Preset switch / panic flush path (flushes notes in the engine).
     fn queue_preset(&mut self) {
         let p = Box::new(self.preset.clone());
         self.queue(EngineCommand::LoadPreset(p));
+        self.preset_dirty = false;
+    }
+
+    /// Live knob edit path: swaps parameter values without flushing notes.
+    fn queue_params(&mut self) {
+        let p = Box::new(self.preset.clone());
+        self.queue(EngineCommand::UpdateParams(p));
         self.preset_dirty = false;
     }
 
@@ -228,7 +249,11 @@ impl HostApp {
             UiAction::SavePreset(name) => self.save_preset(name),
             // The engine has no panic entry point; reloading the current preset flushes the
             // router (NoteOff + AllNotesOff), panics the synth and fades the sampler.
-            UiAction::Panic => self.queue_preset(),
+            // External synths are cleared with CC123 on all 16 channels as well.
+            UiAction::Panic => {
+                self.queue_preset();
+                self.worker.all_notes_off();
+            }
             UiAction::RecenterImu => self.ui_client.recenter_imu(),
             UiAction::DropWav { pad, path } => {
                 if pad < PAD_COUNT {
@@ -303,6 +328,20 @@ impl HostApp {
     /// Once per UI frame: move finished WAVs / preset edits to the engine, drain telemetry and
     /// meters, forward haptic output to the controller and refresh the [`UiViewState`].
     pub fn tick(&mut self) -> &UiViewState {
+        if let Some(e) = self.audio.take_error() {
+            self.status = e;
+        }
+        let midi_err = self
+            .midi_status
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default();
+        if midi_err != self.last_midi_err {
+            if !midi_err.is_empty() {
+                self.status = format!("midi: {midi_err}");
+            }
+            self.last_midi_err = midi_err;
+        }
         for done in self.loader.poll() {
             match done.result {
                 Ok(buf) => {
@@ -314,7 +353,7 @@ impl HostApp {
             }
         }
         if self.preset_dirty {
-            self.queue_preset();
+            self.queue_params();
         }
         if let Some(tx) = self.cmd_tx.as_mut() {
             while let Some(cmd) = self.pending.pop_front() {
@@ -378,6 +417,7 @@ impl HostApp {
         v.current_output_device = self.audio.info().map(|i| i.device.clone());
         v.buffer_size = self.audio.config().buffer_size;
         v.midi_outputs = self.midi_ports.clone();
+        v.status.clone_from(&self.status);
         v.current_midi_out = self.current_midi.clone();
         &self.view
     }
@@ -666,22 +706,166 @@ mod tests {
         let _ = std::fs::remove_dir_all(&r.dir);
     }
 
+    fn all_notes_off_on_every_channel(log: &Log) -> bool {
+        let g = log.lock().unwrap();
+        (0..16u8).all(|ch| g.iter().any(|m| m[..] == [0xB0 | ch, 123, 0]))
+    }
+
     #[test]
-    fn panic_flushes_notes_with_all_notes_off() {
+    fn update_param_while_pad_held_emits_no_note_off_and_keeps_pad_active() {
+        let mut r = rig("live", pressed(&[ControlId::Cross]));
+        render_blocks(&r, 40);
+        wait_for("note on", || {
+            r.log.lock().unwrap().iter().any(|m| m[0] == 0x90)
+        });
+        r.log.lock().unwrap().clear();
+        for i in 0..20 {
+            r.app
+                .handle_action(UiAction::UpdateParam(ParamChange::FilterCutoff(
+                    500.0 + i as f32 * 100.0,
+                )));
+            r.app.tick();
+            let audio = render_blocks(&r, 4);
+            assert!(
+                audio.iter().any(|s| s.abs() > 1e-4),
+                "still sounding while dragging a knob"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        let g = r.log.lock().unwrap();
+        assert!(
+            !g.iter()
+                .any(|m| m[0] & 0xF0 == 0x80 || m[..] == [0xB0, 123, 0]),
+            "param edits must not emit NoteOff/AllNotesOff: {g:?}"
+        );
+        drop(g);
+        let _ = std::fs::remove_dir_all(&r.dir);
+    }
+
+    #[test]
+    fn corrupt_wav_drop_error_text_reaches_the_view_state() {
+        let mut r = rig(
+            "badwav",
+            ControllerSnapshot {
+                connected: true,
+                ..Default::default()
+            },
+        );
+        std::fs::create_dir_all(&r.dir).unwrap();
+        let bad = r.dir.join("bad.wav");
+        std::fs::write(&bad, b"this is not a wav file").unwrap();
+        r.app.handle_action(UiAction::DropWav { pad: 0, path: bad });
+        wait_for("wav error in view", || {
+            r.app.tick().status.starts_with("wav:")
+        });
+        let _ = std::fs::remove_dir_all(&r.dir);
+    }
+
+    struct NoDevice;
+    impl AudioBackend for NoDevice {
+        fn output_devices(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn open(
+            &mut self,
+            _: &AudioConfig,
+            _: crate::audio_host::CoreBuilder<'_>,
+        ) -> Result<crate::audio_host::StreamInfo, String> {
+            Err("no audio output devices found".into())
+        }
+        fn close(&mut self) {}
+    }
+
+    #[test]
+    fn missing_audio_device_is_reported_in_the_view_state() {
+        let hub = ControllerHub::new_for_test(MockDriver::new_dualsense());
+        let midi = FakeMidi {
+            log: Log::default(),
+            opened: Default::default(),
+        };
+        let dir = std::env::temp_dir().join(format!("pulsepad-test-nodev-{}", std::process::id()));
+        let (mut app, _rx) = HostApp::new(hub, Box::new(NoDevice), Box::new(midi), dir);
+        assert_eq!(app.tick().status, "audio: no audio output devices found");
+    }
+
+    #[test]
+    fn runtime_stream_errors_reach_the_view_state() {
+        let mut r = rig(
+            "rt-err",
+            ControllerSnapshot {
+                connected: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(r.app.tick().status, "");
+        r.null
+            .inject_error(crate::audio_host::ErrorFlag::DEVICE_LOST);
+        assert!(
+            r.app.tick().status.contains("device disconnected"),
+            "{}",
+            r.app.view().status
+        );
+        let _ = std::fs::remove_dir_all(&r.dir);
+    }
+
+    #[test]
+    fn audio_restart_midi_switch_and_shutdown_send_all_notes_off_to_outgoing_sink() {
+        let mut r = rig("outgoing", pressed(&[ControlId::Cross]));
+        render_blocks(&r, 40);
+        wait_for("note on", || {
+            r.log.lock().unwrap().iter().any(|m| m[0] == 0x90)
+        });
+        // restart audio while the pad is held
+        r.log.lock().unwrap().clear();
+        r.app
+            .handle_action(UiAction::OpenAudioSettings(AudioSettingsChange {
+                buffer_size: Some(256),
+                ..Default::default()
+            }));
+        wait_for("CC123 after audio restart", || {
+            all_notes_off_on_every_channel(&r.log)
+        });
+        // switch MIDI port: the outgoing sink is silenced
+        r.log.lock().unwrap().clear();
+        r.app
+            .handle_action(UiAction::OpenAudioSettings(AudioSettingsChange {
+                midi_out: Some("Fake B".into()),
+                ..Default::default()
+            }));
+        wait_for("CC123 after port switch", || {
+            all_notes_off_on_every_channel(&r.log)
+        });
+        // shutdown
+        r.log.lock().unwrap().clear();
+        let (log, dir) = (r.log.clone(), r.dir.clone());
+        drop(r.app);
+        assert!(
+            all_notes_off_on_every_channel(&log),
+            "shutdown must silence the sink"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn panic_flushes_held_note_and_clears_every_channel() {
         let mut r = rig("panic", pressed(&[ControlId::Cross]));
         render_blocks(&r, 40);
         wait_for("note on", || {
             r.log.lock().unwrap().iter().any(|m| m[0] == 0x90)
         });
+        let note = r.log.lock().unwrap().iter().find(|m| m[0] == 0x90).unwrap()[1];
         r.app.handle_action(UiAction::Panic);
         r.app.tick();
         render_blocks(&r, 8);
-        wait_for("all notes off", || {
+        wait_for("NoteOff for the held note", || {
             r.log
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|m| m[..] == [0xB0, 123, 0])
+                .any(|m| m[0] & 0xF0 == 0x80 && m[1] == note)
+        });
+        wait_for("CC123 on all 16 channels", || {
+            all_notes_off_on_every_channel(&r.log)
         });
         let _ = std::fs::remove_dir_all(&r.dir);
     }

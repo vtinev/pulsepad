@@ -33,6 +33,9 @@ const DB_FLOOR: f32 = -120.0;
 pub enum EngineCommand {
     SwapPad { pad: usize, buf: SampleBuffer },
     LoadPreset(Box<Preset>),
+    /// Swap parameter values only: NO note flush, pad blocking, synth panic or drone reset.
+    /// For live knob edits of the current preset; the old preset is reclaimed off-thread.
+    UpdateParams(Box<Preset>),
 }
 
 /// Objects returned from the audio thread to be dropped elsewhere.
@@ -243,6 +246,10 @@ impl AudioEngine {
                 Ok(EngineCommand::LoadPreset(new)) => {
                     let old = std::mem::replace(&mut self.preset, new);
                     self.after_preset_change();
+                    Self::reclaim(&mut self.reclaim_tx, old, Reclaimed::Preset);
+                }
+                Ok(EngineCommand::UpdateParams(new)) => {
+                    let old = std::mem::replace(&mut self.preset, new);
                     Self::reclaim(&mut self.reclaim_tx, old, Reclaimed::Preset);
                 }
                 Err(_) => break,
@@ -683,6 +690,39 @@ mod tests {
             max = max.max(peak(&o));
         }
         assert!(max > 0.05);
+    }
+
+    #[test]
+    fn update_params_keeps_held_chord_sounding_without_flush_or_block() {
+        let (mut e, _rx) = engine();
+        let mut cmd = e.command_producer().unwrap();
+        let mut reclaim = e.reclaim_consumer().unwrap();
+        let presets = factory_presets();
+        e.load_preset(presets[5].clone()); // 06 chords
+        let mut o = Out::new();
+        let mut s = snap();
+        s.set_button(ControlId::DpadUp, true);
+        s.set_button(ControlId::Triangle, true);
+        for _ in 0..40 {
+            block(&mut e, &s, &mut o);
+        }
+        let (t0, _) = block(&mut e, &s, &mut o);
+        assert_ne!(t0.pad_mask, 0);
+        let mut edited = presets[5].clone();
+        edited.filter.cutoff_hz = 1234.0;
+        edited.fx.reverb_wet = 0.5;
+        cmd.push(EngineCommand::UpdateParams(Box::new(edited))).ok().unwrap();
+        for _ in 0..40 {
+            let (t, ev) = block(&mut e, &s, &mut o);
+            assert!(
+                !ev.iter().any(|x| matches!(x, MidiEvent::NoteOff { .. } | MidiEvent::AllNotesOff { .. })),
+                "no flush on param update: {ev:?}"
+            );
+            assert_ne!(t.pad_mask, 0, "pad must not be blocked");
+            assert!(t.active_voices > 0 && peak(&o) > 0.01, "notes keep sounding");
+        }
+        assert_eq!(e.preset().filter.cutoff_hz, 1234.0);
+        assert!(matches!(reclaim.pop(), Ok(Reclaimed::Preset(_))), "old preset reclaimed off-thread");
     }
 
     #[test]

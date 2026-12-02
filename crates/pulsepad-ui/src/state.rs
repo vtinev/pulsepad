@@ -34,6 +34,9 @@ pub struct UiViewState {
     pub buffer_size: u32,
     pub midi_outputs: Vec<String>,
     pub current_midi_out: Option<String>,
+    /// Host status / error line (empty = nothing to show). Shown as a neutral, auto-fading,
+    /// dismissible line under the header.
+    pub status: String,
 }
 
 /// Preset / control edits. One variant per editable value so a plugin bridge can map each to a param.
