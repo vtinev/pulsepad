@@ -60,6 +60,16 @@ pub struct HostApp {
     view: UiViewState,
 }
 
+impl Drop for HostApp {
+    /// Reset rumble / lightbar / trigger resistance: the hub thread outlives nothing once the
+    /// last client is gone, so give it a moment to write the default output to the device.
+    fn drop(&mut self) {
+        self.ui_client.claim_focus();
+        self.ui_client.set_output(pulsepad_core::OutputCommand::default());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 impl HostApp {
     /// Build the app and start audio + MIDI. Failures to open devices are not fatal: they are
     /// reported in [`Self::status`] and the user can pick another device in the UI.
@@ -111,6 +121,7 @@ impl HostApp {
         if let Err(e) = app.open_audio() {
             app.status = format!("audio: {e}");
         }
+        app.claim_focus();
         app.refresh_devices();
         let first = select_midi_port(&app.midi_ports, None).map(|i| app.midi_ports[i].clone());
         app.set_midi_out(first);
@@ -224,6 +235,13 @@ impl HostApp {
         self.preset_dirty = false;
     }
 
+    /// Take controller focus and re-send the engine's output (rumble/lightbar/triggers),
+    /// which the hub ignores for clients without focus.
+    fn claim_focus(&mut self) {
+        self.ui_client.claim_focus();
+        self.forwarded_output = None;
+    }
+
     /// Live knob edit path: swaps parameter values without flushing notes.
     fn queue_params(&mut self) {
         let p = Box::new(self.preset.clone());
@@ -247,11 +265,11 @@ impl HostApp {
                 }
             }
             UiAction::SavePreset(name) => self.save_preset(name),
-            // The engine has no panic entry point; reloading the current preset flushes the
-            // router (NoteOff + AllNotesOff), panics the synth and fades the sampler.
-            // External synths are cleared with CC123 on all 16 channels as well.
+            // Same engine effect as the controller panic chord (notes released, voices ramped
+            // out, FX tails flushed, drone off). External synths are cleared with CC123 on all
+            // 16 channels as well.
             UiAction::Panic => {
-                self.queue_preset();
+                self.queue(EngineCommand::Panic);
                 self.worker.all_notes_off();
             }
             UiAction::RecenterImu => self.ui_client.recenter_imu(),
@@ -271,7 +289,7 @@ impl HostApp {
                 self.ui_client.select_device(id.clone());
                 self.selected_controller = id;
             }
-            UiAction::ClaimFocus => self.ui_client.claim_focus(),
+            UiAction::ClaimFocus => self.claim_focus(),
             UiAction::OpenAudioSettings(change) => self.audio_settings(change),
             // The engine has no external note-injection API; auditioning is not wired.
             UiAction::AuditionPad(_) => {}
@@ -466,6 +484,7 @@ mod tests {
         null: NullHandle,
         log: Log,
         opened: Arc<Mutex<Vec<String>>>,
+        sent: Arc<Mutex<Vec<pulsepad_core::OutputCommand>>>,
         dir: PathBuf,
     }
 
@@ -483,7 +502,9 @@ mod tests {
     fn rig(name: &str, snap: ControllerSnapshot) -> Rig {
         let dir = std::env::temp_dir().join(format!("pulsepad-test-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let hub = ControllerHub::new_for_test(MockDriver::new_dualsense().with_snapshot(snap));
+        let driver = MockDriver::new_dualsense().with_snapshot(snap);
+        let sent = driver.sent.clone();
+        let hub = ControllerHub::new_for_test(driver);
         let probe = hub.subscribe();
         wait_for("controller snapshot", || {
             probe.snapshot().connected == snap.connected
@@ -502,6 +523,7 @@ mod tests {
             null,
             log,
             opened,
+            sent,
             dir,
         }
     }
@@ -844,6 +866,37 @@ mod tests {
             "shutdown must silence the sink"
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn startup_claims_focus_so_engine_output_reaches_the_controller() {
+        let mut r = rig("focus", pressed(&[ControlId::Cross]));
+        assert!(r.app.tick().focus_claimed, "focus claimed at startup");
+        render_blocks(&r, 40);
+        wait_for("non-default output forwarded to the driver", || {
+            r.app.tick();
+            r.sent
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| *c != pulsepad_core::OutputCommand::default())
+        });
+        let sent = r.sent.clone();
+        let dir = r.dir.clone();
+        drop(r.app);
+        wait_for("default output on quit", || {
+            sent.lock().unwrap().last() == Some(&pulsepad_core::OutputCommand::default())
+        });
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn panic_action_queues_engine_panic_not_load_preset() {
+        let mut r = rig("panicq", ControllerSnapshot::default());
+        r.app.handle_action(UiAction::Panic);
+        assert!(r.app.pending.iter().any(|c| matches!(c, EngineCommand::Panic)));
+        assert!(!r.app.pending.iter().any(|c| matches!(c, EngineCommand::LoadPreset(_))));
+        let _ = std::fs::remove_dir_all(&r.dir);
     }
 
     #[test]

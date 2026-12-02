@@ -97,6 +97,8 @@ pub struct Worker {
     preset_dir: PathBuf,
     #[cfg(test)]
     sent: (usize, usize),
+    #[cfg(test)]
+    panics_sent: usize,
 }
 
 impl Worker {
@@ -125,6 +127,8 @@ impl Worker {
             preset_dir,
             #[cfg(test)]
             sent: (0, 0),
+            #[cfg(test)]
+            panics_sent: 0,
         }
     }
 
@@ -191,7 +195,9 @@ impl Worker {
             Msg::PresetLoaded => self.send_effective(true),
             Msg::Panic => {
                 self.shared.panic_flag.store(true, Ordering::Release);
-                self.send_effective(true); // flushes router, synth, sampler
+                // Same as the controller panic chord: release notes, ramp voices, flush FX tails,
+                // drone stays off (a plain preset reload would restart the drone and keep tails).
+                self.queue(EngineCommand::Panic);
             }
             Msg::DropWav { pad, path } => {
                 if pad < PAD_COUNT {
@@ -282,6 +288,7 @@ impl Worker {
                 match &cmd {
                     EngineCommand::UpdateParams(_) => self.sent.0 += 1,
                     EngineCommand::LoadPreset(_) => self.sent.1 += 1,
+                    EngineCommand::Panic => self.panics_sent += 1,
                     _ => {}
                 }
                 if let Err(rtrb::PushError::Full(c)) = link.cmd_tx.push(cmd) {
@@ -339,6 +346,12 @@ impl Worker {
     #[cfg(test)]
     pub(crate) fn sent_counts(&self) -> (usize, usize) {
         self.sent
+    }
+
+    /// Test hook: number of `EngineCommand::Panic` sent to the engine.
+    #[cfg(test)]
+    pub(crate) fn panics_sent(&self) -> usize {
+        self.panics_sent
     }
 
     /// Test hook: objects waiting in the reclaim ring.

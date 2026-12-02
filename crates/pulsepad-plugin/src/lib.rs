@@ -465,6 +465,18 @@ mod tests {
     }
 
     #[test]
+    fn header_panic_action_enqueues_engine_panic_not_a_preset_reload() {
+        let mut r = rig(ControllerSnapshot::default());
+        r.run(1);
+        let before = r.worker.sent_counts();
+        assert_eq!(r.worker.panics_sent(), 0);
+        handle_action(&r.shared, &mut DirectWriter, UiAction::Panic);
+        r.run(2);
+        assert_eq!(r.worker.panics_sent(), 1);
+        assert_eq!(r.worker.sent_counts().1, before.1, "no LoadPreset for Panic");
+    }
+
+    #[test]
     fn knob_moves_use_update_params_never_load_preset() {
         let mut r = rig(ControllerSnapshot::default());
         r.run(1);
