@@ -24,6 +24,53 @@ pub struct UiLocal {
     pub standalone: bool,
 }
 
+/// Nothing selected: how to use the drawing, and what each button does (click one to inspect).
+fn inspector_empty(ui: &mut Ui, local: &mut UiLocal) {
+    ui.label(
+        RichText::new(
+            "Click a control on the controller to shape its response. Hold a pad to play it.",
+        )
+        .size(10.0)
+        .color(LABEL),
+    );
+    ui.add_space(6.0);
+    caption(ui, "Buttons");
+    use ControlId::*;
+    let mut rows: Vec<(&str, ControlId, &str)> = vec![
+        ("L1 / R1", L1, "Octave down / up"),
+        ("TOUCHPAD", TouchClick, "Press: stutter"),
+        ("MUTE", Mute, "App audio on / off"),
+        ("OPT+CREATE", Options, "Panic"),
+    ];
+    if local.standalone {
+        rows.extend([
+            ("L3", L3, "Latch on / off"),
+            ("R3", R3, "Arpeggiator on / off"),
+            ("PS", Ps, "Next preset"),
+        ]);
+    }
+    for (name, ctl, what) in rows {
+        let r = ui
+            .horizontal(|ui| {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(72.0, 16.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.set_min_width(72.0);
+                        ui.label(RichText::new(name).size(9.5).color(TEXT));
+                    },
+                );
+                ui.label(RichText::new(what).size(9.5).color(LABEL));
+            })
+            .response
+            .interact(Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if r.clicked() {
+            local.selected_control = Some(ctl);
+        }
+    }
+}
+
 /// What a non-pad button does, for the Input Inspector.
 pub fn button_role(ctl: ControlId, standalone: bool) -> Option<&'static str> {
     use ControlId::*;
@@ -59,7 +106,9 @@ pub const PAD_CONTROLS: [ControlId; PAD_COUNT] = [
     ControlId::DpadLeft,
     ControlId::DpadRight,
 ];
-const PAD_NAMES: [&str; PAD_COUNT] = ["X", "O", "SQR", "TRI", "UP", "DN", "LT", "RT"];
+const PAD_NAMES: [&str; PAD_COUNT] = [
+    "CROSS", "CIRCLE", "SQUARE", "TRIANGLE", "UP", "DOWN", "LEFT", "RIGHT",
+];
 
 /// Indices of mod slots to show: any slot that is enabled or has a source/target assigned.
 pub fn mod_visible_slots(slots: &[ModSlot]) -> Vec<usize> {
@@ -108,12 +157,15 @@ pub fn status_badge(s: &ControllerSnapshot, focus: bool) -> String {
         ConnectionKind::Bluetooth => "BT",
         ConnectionKind::StandardGamepad => "GP",
     };
-    format!(
-        "{kind} {conn} {}Hz {}%{}",
-        s.poll_hz,
-        s.battery_pct,
-        if focus { " Focus" } else { "" }
-    )
+    let mut parts = vec![kind.to_string(), conn.to_string()];
+    if s.poll_hz > 0 {
+        parts.push(format!("{} Hz", s.poll_hz));
+    }
+    parts.push(format!("{}%", s.battery_pct));
+    if focus {
+        parts.push("Focus".into());
+    }
+    parts.join(" · ")
 }
 
 fn param(
@@ -512,7 +564,7 @@ pub fn status_line(ui: &mut Ui, local: &mut UiLocal, status: &str) {
 
 fn profile_mode(p: &TriggerProfile) -> (&'static str, Option<f32>) {
     match p {
-        TriggerProfile::Off => ("Off", None),
+        TriggerProfile::Off => ("Free", None),
         TriggerProfile::Spring { start, .. } => ("Spring", Some(*start)),
         TriggerProfile::Detent { start, .. } => ("Detent", Some(*start)),
         TriggerProfile::Buzz { start, .. } => ("Buzz", Some(*start)),
@@ -534,10 +586,12 @@ pub fn left_wing(ui: &mut Ui, local: &mut UiLocal, st: &UiViewState, out: &mut V
                     let (rect, _) = ui.allocate_exact_size(Vec2::new(100.0, 12.0), Sense::hover());
                     hbar(ui, rect, lvl, start, AMBER);
                     ui.label(
-                        RichText::new(format!("{:>3.0}% {mode}", lvl * 100.0))
+                        RichText::new(format!("{:>3.0}%", lvl * 100.0))
                             .size(9.5)
-                            .color(TEXT_DIM),
+                            .color(if lvl > 0.02 { TEXT } else { TEXT_DIM }),
                     );
+                    ui.label(RichText::new(mode).size(9.0).color(LABEL))
+                        .on_hover_text("Trigger resistance (set it in the Input Inspector)");
                 });
             }
             ui.add_space(8.0);
@@ -546,22 +600,24 @@ pub fn left_wing(ui: &mut Ui, local: &mut UiLocal, st: &UiViewState, out: &mut V
                 ui.allocate_exact_size(Vec2::new(ui.available_width(), 56.0), Sense::hover());
             paint_horizon(ui, rect, &st.snapshot.imu);
             ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(if st.snapshot.imu.shake > 0.3 {
-                        "SHAKE!"
-                    } else {
-                        "shake -"
-                    })
-                    .size(9.5)
-                    .color(if st.snapshot.imu.shake > 0.3 {
-                        AMBER_BRIGHT
-                    } else {
-                        TEXT_DIM
-                    }),
-                );
-                if ui.small_button("Zero / Recenter").clicked() {
-                    out.push(UiAction::RecenterImu);
-                }
+                let shake = st.snapshot.imu.shake.clamp(0.0, 1.0);
+                let live = st.snapshot.connected && shake > 0.02;
+                ui.label(RichText::new("Shake").size(10.0).color(if live {
+                    AMBER_BRIGHT
+                } else {
+                    LABEL
+                }));
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(60.0, 8.0), Sense::hover());
+                hbar(ui, rect, if live { shake } else { 0.0 }, None, AMBER);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .small_button("Recenter")
+                        .on_hover_text("Make the controller's current position level")
+                        .clicked()
+                    {
+                        out.push(UiAction::RecenterImu);
+                    }
+                });
             });
             ui.add_space(8.0);
             module_header(ui, "Pad Bank");
@@ -625,7 +681,8 @@ fn pad_bank(ui: &mut Ui, local: &mut UiLocal, st: &UiViewState, out: &mut Vec<Ui
             for col in 0..2 {
                 // 2x4: left column = face pads, right column = d-pad pads
                 let i = col * 4 + row;
-                let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 38.0), Sense::click());
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 34.0), Sense::click());
+                let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                 let ctl = PAD_CONTROLS[i];
                 let vel = if st.snapshot.connected {
                     control_level(&st.snapshot, ctl)
@@ -650,6 +707,8 @@ fn pad_bank(ui: &mut Ui, local: &mut UiLocal, st: &UiViewState, out: &mut Vec<Ui
                     AMBER
                 } else if sel {
                     TEXT
+                } else if resp.hovered() {
+                    TEXT_DIM
                 } else {
                     BORDER
                 };
@@ -659,12 +718,25 @@ fn pad_bank(ui: &mut Ui, local: &mut UiLocal, st: &UiViewState, out: &mut Vec<Ui
                     Stroke::new(1.0, sc),
                     StrokeKind::Inside,
                 );
+                let corner = if vel > 0.0 { AMBER_BRIGHT } else { LABEL };
                 p.text(
-                    rect.left_top() + Vec2::new(4.0, 3.0),
+                    rect.left_top() + Vec2::new(5.0, 3.0),
                     Align2::LEFT_TOP,
                     PAD_NAMES[i],
-                    FontId::monospace(9.0),
-                    TEXT_DIM,
+                    FontId::monospace(8.5),
+                    corner,
+                );
+                let role = match st.preset.pads.get(i).map(|c| c.role) {
+                    Some(PadRole::Sampler) => "SMP",
+                    Some(PadRole::Both) => "BOTH",
+                    _ => "SYN",
+                };
+                p.text(
+                    rect.right_top() + Vec2::new(-5.0, 3.0),
+                    Align2::RIGHT_TOP,
+                    role,
+                    FontId::monospace(8.0),
+                    if vel > 0.0 { AMBER } else { TEXT_DIM },
                 );
                 p.text(
                     rect.center() + Vec2::new(0.0, 5.0),
@@ -725,7 +797,7 @@ pub fn right_wing(ui: &mut Ui, local: &mut UiLocal, st: &UiViewState, out: &mut 
 fn inspector(ui: &mut Ui, local: &mut UiLocal, st: &UiViewState, out: &mut Vec<UiAction>) {
     module_header(ui, "Input Inspector");
     let Some(ctl) = local.selected_control else {
-        ui.label(RichText::new("Click a control on the blueprint").color(TEXT_DIM));
+        inspector_empty(ui, local);
         return;
     };
     ui.label(RichText::new(control_name(ctl)).color(TEXT));
@@ -1193,8 +1265,8 @@ pub fn rack(ui: &mut Ui, st: &UiViewState, out: &mut Vec<UiAction>) -> Vec<(Rect
                         "Crush",
                         x.bitcrush_bits,
                         (1.0, 16.0),
-                        "b",
-                        1,
+                        " bit",
+                        0,
                         ParamChange::BitcrushBits as Mk,
                     ),
                     (
@@ -1372,6 +1444,8 @@ mod tests {
         s.kind = ControllerKind::DualSense;
         s.battery_pct = 87;
         s.poll_hz = 250;
-        assert_eq!(status_badge(&s, true), "DS5 USB 250Hz 87% Focus");
+        assert_eq!(status_badge(&s, true), "DS5 · USB · 250 Hz · 87% · Focus");
+        s.poll_hz = 0;
+        assert_eq!(status_badge(&s, false), "DS5 · USB · 87%");
     }
 }

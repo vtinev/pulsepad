@@ -345,13 +345,24 @@ fn paint_log_fft(ui: &Ui, plot: Rect, a: &FftAnalyzer) {
         mesh.add_triangle(k + 1, k + 3, k + 2);
     }
     p.add(Shape::mesh(mesh));
+    // Amber only while there is sound; silence is a quiet graphite floor with a hint.
+    let live = poly.iter().any(|q| db_to_unit_y(plot, q.y) > 0.03);
     for seg in segs {
         p.add(CubicBezierShape::from_points_stroke(
             seg,
             false,
             Color32::TRANSPARENT,
-            Stroke::new(1.6, AMBER_BRIGHT),
+            Stroke::new(1.6, if live { AMBER_BRIGHT } else { GRAPHITE }),
         ));
+    }
+    if !live {
+        p.text(
+            plot.center(),
+            Align2::CENTER_CENTER,
+            "Play a pad to see the spectrum",
+            FontId::monospace(10.0),
+            TEXT_DIM,
+        );
     }
 }
 
