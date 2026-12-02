@@ -62,6 +62,8 @@ pub enum ModTarget {
     ReverbWet,
     SamplerStart,
     SamplerPitch,
+    DelayTime,
+    Pan,
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

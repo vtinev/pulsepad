@@ -275,6 +275,8 @@ pub struct SampleBank {
     voices: [SVoice; SAMPLE_VOICES],
     counter: u64,
     start: f32,
+    fading: bool,
+    fade_gain: f32,
 }
 
 impl SampleBank {
@@ -295,6 +297,8 @@ impl SampleBank {
             }; SAMPLE_VOICES],
             counter: 0,
             start: 0.0,
+            fading: false,
+            fade_gain: 1.0,
         }
     }
 
@@ -310,9 +314,30 @@ impl SampleBank {
         std::mem::replace(&mut self.pads[pad], buf)
     }
 
+    /// Ramp all playing voices to silence over ~4 ms (no click); triggers are ignored
+    /// until the ramp completes.
+    pub fn silence(&mut self) {
+        if self.voices.iter().any(|v| v.active) {
+            self.fading = true;
+        }
+    }
+
+    /// Hard stop (only when output is muted).
+    pub fn reset(&mut self) {
+        for v in self.voices.iter_mut() {
+            v.active = false;
+        }
+        self.fading = false;
+        self.fade_gain = 1.0;
+    }
+
+    pub fn active_voices(&self) -> usize {
+        self.voices.iter().filter(|v| v.active).count()
+    }
+
     /// Voices read pads by index (no `Arc` clone/drop on the audio thread).
     pub fn trigger(&mut self, pad: usize, vel: f32) {
-        if pad >= PAD_COUNT || self.pads[pad].frames() == 0 {
+        if self.fading || pad >= PAD_COUNT || self.pads[pad].frames() == 0 {
             return;
         }
         let vel = if vel.is_finite() {
@@ -378,6 +403,14 @@ impl SampleBank {
             l += a * v.gain;
             r += b * v.gain;
             v.pos += buf.sample_rate as f64 / self.sr as f64 * pitch;
+        }
+        if self.fading {
+            l *= self.fade_gain;
+            r *= self.fade_gain;
+            self.fade_gain -= 1.0 / (0.004 * self.sr);
+            if self.fade_gain <= 0.0 {
+                self.reset();
+            }
         }
         let fin = |x: f32| {
             if x.is_finite() {
@@ -517,5 +550,33 @@ mod tests {
             let (l, r) = bank.next_stereo(&params);
             assert!(l.is_finite() && r.is_finite());
         }
+    }
+
+    #[test]
+    fn silence_ramps_to_zero_then_accepts_triggers() {
+        let mut bank = SampleBank::new(48_000.0);
+        let kit = generate_factory_kit(48_000);
+        for (i, b) in kit.into_iter().enumerate() {
+            bank.swap_pad(i, b);
+        }
+        let p = SamplerParams::default();
+        bank.trigger(7, 1.0); // smooth sub drop
+        for _ in 0..2000 {
+            bank.next_stereo(&p);
+        }
+        bank.silence();
+        bank.trigger(0, 1.0); // ignored while fading
+        let mut prev = bank.next_stereo(&p).0;
+        let mut max_jump = 0.0f32;
+        for _ in 0..400 {
+            let l = bank.next_stereo(&p).0;
+            max_jump = max_jump.max((l - prev).abs());
+            prev = l;
+        }
+        assert!(max_jump < 0.1, "click {max_jump}");
+        assert_eq!(bank.active_voices(), 0);
+        assert_eq!(bank.next_stereo(&p), (0.0, 0.0));
+        bank.trigger(0, 1.0);
+        assert_eq!(bank.active_voices(), 1);
     }
 }

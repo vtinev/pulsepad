@@ -1,11 +1,9 @@
 //! 8-voice polyphonic synth: PolyBLEP saw/pulse, sine, 2-op FM morph, sub osc,
 //! 2-voice unison and ADSR. `next_stereo` performs no allocation, locking or I/O.
-use pulsepad_core::{SynthParams, Waveform};
+use pulsepad_core::SynthParams;
 use std::f32::consts::TAU;
 
 pub const VOICES: usize = 8;
-const DECAY_S: f32 = 0.1;
-const SUSTAIN: f32 = 0.8;
 const PANIC_RAMP_S: f32 = 0.004;
 const VOICE_GAIN: f32 = 0.3;
 
@@ -52,7 +50,6 @@ enum Kind {
     Saw,
     Pulse,
     Sine,
-    Tri,
     Fm,
 }
 
@@ -76,7 +73,6 @@ fn osc(kind: Kind, t: f32, dt: f32) -> f32 {
             (if t < 0.5 { 1.0 } else { -1.0 }) + poly_blep(t, dt) - poly_blep(t2, dt)
         }
         Kind::Sine => (t * TAU).sin(),
-        Kind::Tri => 4.0 * (t - 0.5).abs() - 1.0,
         // 2-op FM, 2:1 modulator ratio.
         Kind::Fm => (t * TAU + 2.0 * (t * 2.0 * TAU).sin()).sin(),
     }
@@ -111,10 +107,7 @@ pub struct PolySynth {
     voices: [Voice; VOICES],
     counter: u64,
     last_release_s: f32,
-    /// `Some(0..=3)` overrides `SynthParams::waveform` with the morph oscillator.
-    wave_morph: Option<f32>,
-    sub_level: f32,
-    unison_cents: f32,
+    pitch_ratio: f32,
     panic_gain: f32,
     panicking: bool,
 }
@@ -130,23 +123,37 @@ impl PolySynth {
             voices: [Voice::IDLE; VOICES],
             counter: 0,
             last_release_s: 0.3,
-            wave_morph: None,
-            sub_level: 0.25,
-            unison_cents: 7.0,
+            pitch_ratio: 1.0,
             panic_gain: 1.0,
             panicking: false,
         }
     }
 
-    /// Select morph oscillator (0 saw, 1 pulse, 2 sine, 3 FM); `None` follows `SynthParams::waveform`.
-    pub fn set_wave_morph(&mut self, morph: Option<f32>) {
-        self.wave_morph = morph.map(|m| finite_or(m, 0.0).clamp(0.0, 3.0));
+    /// Global pitch multiplier (bend / pitch modulation), clamped to +-2 octaves.
+    pub fn set_pitch_ratio(&mut self, ratio: f32) {
+        self.pitch_ratio = finite_or(ratio, 1.0).clamp(0.25, 4.0);
     }
-    pub fn set_sub_level(&mut self, level: f32) {
-        self.sub_level = finite_or(level, 0.0).clamp(0.0, 1.0);
+
+    pub fn is_panicking(&self) -> bool {
+        self.panicking
     }
-    pub fn set_unison_detune_cents(&mut self, cents: f32) {
-        self.unison_cents = finite_or(cents, 0.0).clamp(0.0, 50.0);
+
+    /// Bitmask of non-idle voices.
+    pub fn voice_mask(&self) -> u8 {
+        let mut m = 0;
+        for (i, v) in self.voices.iter().enumerate() {
+            if v.stage != Stage::Idle {
+                m |= 1 << i;
+            }
+        }
+        m
+    }
+
+    /// Hard reset: all voices idle immediately (use only when output is muted/faded).
+    pub fn reset(&mut self) {
+        self.voices = [Voice::IDLE; VOICES];
+        self.panic_gain = 1.0;
+        self.panicking = false;
     }
 
     pub fn active_voices(&self) -> usize {
@@ -205,10 +212,12 @@ impl PolySynth {
         let volume = finite_or(params.volume, 0.7).clamp(0.0, 1.0);
         self.last_release_s = release;
         let sr = self.sr;
-        let morph = self.wave_morph;
-        let wf = params.waveform;
-        let detune = 2f32.powf(self.unison_cents / 1200.0);
-        let sub = self.sub_level;
+        let morph = finite_or(params.wave_morph, 0.0).clamp(0.0, 3.0);
+        let decay = finite_or(params.decay_s, 0.1).clamp(0.001, 10.0);
+        let sustain = finite_or(params.sustain, 0.8).clamp(0.0, 1.0);
+        let detune = 2f32.powf(finite_or(params.unison_detune_cents, 0.0).clamp(0.0, 50.0) / 1200.0);
+        let sub = finite_or(params.sub_level, 0.0).clamp(0.0, 1.0);
+        let ratio = self.pitch_ratio;
         let (mut l, mut r) = (0.0f32, 0.0f32);
 
         for v in self.voices.iter_mut() {
@@ -222,9 +231,9 @@ impl PolySynth {
                     }
                 }
                 Stage::Decay => {
-                    v.level -= (1.0 - SUSTAIN) / (DECAY_S * sr);
-                    if v.level <= SUSTAIN {
-                        v.level = SUSTAIN;
+                    v.level -= (1.0 - sustain) / (decay * sr);
+                    if v.level <= sustain {
+                        v.level = sustain;
                         v.stage = Stage::Sustain;
                     }
                 }
@@ -237,24 +246,15 @@ impl PolySynth {
                     }
                 }
             }
-            let dt_a = (v.freq * detune / sr).min(0.45);
-            let dt_b = (v.freq / detune / sr).min(0.45);
-            let (a, b) = match morph {
-                Some(m) => (morph_osc(m, v.ph_a, dt_a), morph_osc(m, v.ph_b, dt_b)),
-                None => {
-                    let k = match wf {
-                        Waveform::Sine => Kind::Sine,
-                        Waveform::Saw => Kind::Saw,
-                        Waveform::Square => Kind::Pulse,
-                        Waveform::Triangle => Kind::Tri,
-                    };
-                    (osc(k, v.ph_a, dt_a), osc(k, v.ph_b, dt_b))
-                }
-            };
+            let f0 = v.freq * ratio;
+            let dt_a = (f0 * detune / sr).min(0.45);
+            let dt_b = (f0 / detune / sr).min(0.45);
+            let a = morph_osc(morph, v.ph_a, dt_a);
+            let b = morph_osc(morph, v.ph_b, dt_b);
             let s = (v.ph_sub * TAU).sin() * sub;
             v.ph_a = (v.ph_a + dt_a).fract();
             v.ph_b = (v.ph_b + dt_b).fract();
-            v.ph_sub = (v.ph_sub + v.freq * 0.5 / sr).fract();
+            v.ph_sub = (v.ph_sub + f0 * 0.5 / sr).fract();
             let amp = v.level * v.vel * VOICE_GAIN;
             l += (a * 0.75 + b * 0.25 + s) * 0.5 * amp;
             r += (b * 0.75 + a * 0.25 + s) * 0.5 * amp;
@@ -325,9 +325,9 @@ mod tests {
         let mut synth = PolySynth::new(sr);
         let params = SynthParams {
             release_s: 0.05,
+            wave_morph: 2.0, // sine: smooth, so jump bound is meaningful
             ..SynthParams::default()
         };
-        synth.set_wave_morph(Some(2.0)); // sine: smooth, so jump bound is meaningful
         synth.note_on(69, 1.0);
         for _ in 0..24_000 {
             synth.next_stereo(&params);
@@ -351,15 +351,19 @@ mod tests {
     #[test]
     fn morph_and_nan_params_stay_finite() {
         let mut synth = PolySynth::new(48_000.0);
-        let params = SynthParams {
+        let mut params = SynthParams {
             attack_s: f32::NAN,
             release_s: f32::INFINITY,
             volume: f32::NAN,
+            wave_morph: f32::NAN,
+            sustain: f32::NAN,
+            decay_s: f32::NAN,
+            sub_level: f32::NAN,
+            unison_detune_cents: f32::NAN,
             ..SynthParams::default()
         };
-        synth.set_wave_morph(Some(f32::NAN));
-        for m in [0.0, 0.5, 1.5, 2.5, 3.0] {
-            synth.set_wave_morph(Some(m));
+        for m in [f32::NAN, 0.0, 0.5, 1.5, 2.5, 3.0] {
+            params.wave_morph = m;
             synth.note_on(72, f32::NAN);
             synth.note_on(40, 1.0);
             for _ in 0..2000 {
@@ -367,5 +371,29 @@ mod tests {
                 assert!(l.is_finite() && r.is_finite());
             }
         }
+    }
+
+    #[test]
+    fn params_drive_sustain_sub_and_morph() {
+        let sr = 48_000.0;
+        let run = |p: &SynthParams| {
+            let mut s = PolySynth::new(sr);
+            s.note_on(57, 1.0);
+            let mut rms = 0.0f32;
+            for i in 0..(sr as usize) {
+                let (l, _) = s.next_stereo(p);
+                if i > (sr as usize) / 2 {
+                    rms += l * l;
+                }
+            }
+            rms
+        };
+        let base = SynthParams { sub_level: 0.0, sustain: 0.8, ..SynthParams::default() };
+        let low_sustain = SynthParams { sustain: 0.1, ..base.clone() };
+        assert!(run(&low_sustain) < run(&base) * 0.5);
+        let sub = SynthParams { sub_level: 1.0, ..base.clone() };
+        assert!((run(&sub) - run(&base)).abs() > 1e-3);
+        let fm = SynthParams { wave_morph: 3.0, ..base.clone() };
+        assert!((run(&fm) - run(&base)).abs() > 1e-3);
     }
 }

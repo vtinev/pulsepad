@@ -10,8 +10,10 @@
 //! keeps the note in the active table until it can be emitted. Panic /
 //! `release_all` emit NoteOffs while keeping one slot for the final
 //! `AllNotesOff`, which implicitly silences anything that did not fit.
-use crate::scale::{apply_curve, ScaleKind};
-use pulsepad_core::{ControlId, ControllerSnapshot, ModSource, ModTarget, Preset, PAD_COUNT};
+use crate::scale::{apply_curve, QuantScale, ScaleQuantizer, SmallNoteSet};
+use pulsepad_core::{
+    ControlId, ControllerSnapshot, ModSource, ModTarget, PadRole, Preset, PAD_COUNT,
+};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum NoteExprKind {
@@ -90,10 +92,11 @@ pub fn mod_target_index(t: ModTarget) -> Option<usize> {
         ReverbWet => 8,
         SamplerStart => 9,
         SamplerPitch => 10,
+        DelayTime => 11,
+        Pan => 12,
     })
 }
 
-const NO_NOTE: u8 = 255;
 const CH: u8 = 0;
 const PAD_BUTTONS: [ControlId; PAD_COUNT] = [
     ControlId::Cross,
@@ -132,8 +135,8 @@ impl Out<'_> {
 }
 
 pub struct ControlRouter {
-    /// Note currently sounded by each pad (`NO_NOTE` = none).
-    pad_note: [u8; PAD_COUNT],
+    /// Notes currently sounded by each pad (empty = none). Chord pads hold several.
+    pad_notes: [SmallNoteSet; PAD_COUNT],
     /// Pads that must be released before they may sound again (after a panic).
     blocked: u8,
     /// 128-bit set of sounding notes.
@@ -191,7 +194,7 @@ fn source_value(s: ModSource, snap: &ControllerSnapshot) -> f32 {
 impl ControlRouter {
     pub fn new() -> Self {
         Self {
-            pad_note: [NO_NOTE; PAD_COUNT],
+            pad_notes: [SmallNoteSet::default(); PAD_COUNT],
             blocked: 0,
             active: [0; 16],
             prev_panic: false,
@@ -219,7 +222,7 @@ impl ControlRouter {
 
     fn clear_all(&mut self) {
         self.active = [0; 16];
-        self.pad_note = [NO_NOTE; PAD_COUNT];
+        self.pad_notes = [SmallNoteSet::default(); PAD_COUNT];
         self.pending_all_off = false;
     }
 
@@ -251,18 +254,74 @@ impl ControlRouter {
         out.n
     }
 
+    /// Bitmask of pads that currently sound at least one note.
+    pub fn sounding_pads(&self) -> u8 {
+        let mut m = 0;
+        for (i, p) in self.pad_notes.iter().enumerate() {
+            if p.len > 0 {
+                m |= 1 << i;
+            }
+        }
+        m
+    }
+
+    /// Notes currently sounded by pad `i` (empty when silent or out of range).
+    pub fn pad_notes(&self, i: usize) -> &[u8] {
+        self.pad_notes.get(i).map_or(&[], |p| p.as_slice())
+    }
+
+    /// Block every pad whose button is held in `buttons` until it is released
+    /// (used on preset switch so held pads do not retrigger under the new preset).
+    pub fn block_held_pads(&mut self, buttons: u32) {
+        for (i, b) in PAD_BUTTONS.iter().enumerate() {
+            if b.button_bit().is_some_and(|bit| buttons & (1 << bit) != 0) {
+                self.blocked |= 1 << i;
+            }
+        }
+    }
+
+    fn note_held_elsewhere(&self, i: usize, note: u8) -> bool {
+        (0..PAD_COUNT).any(|j| j != i && self.pad_notes[j].as_slice().contains(&note))
+    }
+
     fn release_pad(&mut self, i: usize, out: &mut Out) {
-        let note = self.pad_note[i];
-        if note == NO_NOTE {
+        let cur = self.pad_notes[i];
+        let mut left = SmallNoteSet::default();
+        for &note in cur.as_slice() {
+            if self.note_held_elsewhere(i, note) {
+                continue;
+            }
+            if out.push(MidiEvent::NoteOff { ch: CH, note }) {
+                self.set_active(note, false);
+            } else {
+                left.push(note); // stays active, retried next frame
+            }
+        }
+        self.pad_notes[i] = left;
+    }
+
+    /// All-or-nothing chord start (partial only if the buffer can never fit the chord).
+    fn start_pad(&mut self, i: usize, set: SmallNoteSet, vel: f32, out: &mut Out) {
+        let k = set.len as usize;
+        let room = out.buf.len() - out.n;
+        let take = if room >= k {
+            k
+        } else if out.n == 0 {
+            room
+        } else {
+            0
+        };
+        if take == 0 {
+            out.dropped += k;
             return;
         }
-        let shared = (0..PAD_COUNT).any(|j| j != i && self.pad_note[j] == note);
-        if shared {
-            self.pad_note[i] = NO_NOTE;
-        } else if out.push(MidiEvent::NoteOff { ch: CH, note }) {
-            self.set_active(note, false);
-            self.pad_note[i] = NO_NOTE;
-        } // else: stays active, retried next frame
+        let mut got = SmallNoteSet::default();
+        for &note in &set.as_slice()[..take] {
+            out.push(MidiEvent::NoteOn { ch: CH, note, vel });
+            self.set_active(note, true);
+            got.push(note);
+        }
+        self.pad_notes[i] = got;
     }
 
     pub fn process(
@@ -302,22 +361,40 @@ impl ControlRouter {
         }
 
         // Pads.
-        let scale = ScaleKind::from(preset.scale);
+        let scale = QuantScale::from(preset.scale);
+        let root = preset.root_note.min(127);
+        let octave = if preset.octave_shift {
+            snap.button(ControlId::R1) as i32 - snap.button(ControlId::L1) as i32
+        } else {
+            0
+        };
+        let mut synth_degree = 0usize;
         for (i, b) in PAD_BUTTONS.iter().enumerate() {
-            let pressed = snap.button(*b) && preset.pads.get(i).is_some();
+            let cfg = preset.pads.get(i);
+            let degree = synth_degree;
+            if cfg.is_some_and(|c| c.role != PadRole::Sampler) {
+                synth_degree += 1;
+            }
+            let pressed = snap.button(*b) && cfg.is_some();
             if !snap.button(*b) {
                 self.blocked &= !(1 << i);
             }
             let want = pressed && self.blocked & (1 << i) == 0;
-            let sounding = self.pad_note[i] != NO_NOTE;
+            let sounding = self.pad_notes[i].len > 0;
             if want && !sounding {
                 let pad = &preset.pads[i];
-                let note = scale.snap(preset.root_note.min(127), pad.midi_note.min(127));
                 let vel = apply_curve(0.8, 0.0, pad.curve).clamp(0.01, 1.0);
-                if out.push(MidiEvent::NoteOn { ch: CH, note, vel }) {
-                    self.pad_note[i] = note;
-                    self.set_active(note, true);
-                }
+                let set = if scale.is_chord() && pad.role != PadRole::Sampler {
+                    let mut s = ScaleQuantizer::notes_for_pad(root, scale, octave as i8, degree);
+                    s.len = s.len.min(4);
+                    s
+                } else {
+                    let n = scale.snap(root, pad.midi_note.min(127)) as i32 + 12 * octave;
+                    let mut s = SmallNoteSet::default();
+                    s.push(n.clamp(0, 127) as u8);
+                    s
+                };
+                self.start_pad(i, set, vel, &mut out);
             } else if !want && sounding {
                 self.release_pad(i, &mut out);
             }
@@ -601,5 +678,127 @@ mod tests {
         let f = r.process(&s, &p, 0.0026, &mut b);
         assert!(matches!(b[0], MidiEvent::NoteOff { .. }));
         assert_eq!(f.midi_count, 1);
+    }
+
+    fn chord_preset() -> Preset {
+        Preset {
+            scale: pulsepad_core::ScaleKind::Chord7th,
+            root_note: 60,
+            ..Preset::default()
+        }
+    }
+
+    fn count(ev: &[MidiEvent]) -> (usize, usize) {
+        (
+            ev.iter().filter(|e| matches!(e, MidiEvent::NoteOn { .. })).count(),
+            ev.iter().filter(|e| matches!(e, MidiEvent::NoteOff { .. })).count(),
+        )
+    }
+
+    #[test]
+    fn chord_pad_emits_four_notes_and_releases_all_on_button_up() {
+        let mut r = ControlRouter::new();
+        let p = chord_preset();
+        let mut b = buf();
+        let mut s = snap();
+        s.set_button(ControlId::Cross, true);
+        let f = r.process(&s, &p, 0.0026, &mut b);
+        assert_eq!(count(&b[..f.midi_count]), (4, 0));
+        assert_eq!(r.pad_notes(0), &[60, 64, 67, 71]);
+        assert_eq!(r.active_note_count(), 4);
+        s.set_button(ControlId::Cross, false);
+        let f = r.process(&s, &p, 0.0026, &mut b);
+        assert_eq!(count(&b[..f.midi_count]), (0, 4));
+        assert_eq!(r.active_note_count(), 0);
+        assert_eq!(r.sounding_pads(), 0);
+    }
+
+    #[test]
+    fn chord_is_released_by_panic_release_all_and_disconnect() {
+        let p = chord_preset();
+        let mut b = buf();
+        // panic
+        let mut r = ControlRouter::new();
+        let mut s = snap();
+        s.set_button(ControlId::Cross, true);
+        s.set_button(ControlId::Square, true);
+        r.process(&s, &p, 0.0026, &mut b);
+        assert_eq!(r.active_note_count(), 5); // overlapping chords share notes
+        s.set_button(ControlId::Options, true);
+        s.set_button(ControlId::Create, true);
+        let f = r.process(&s, &p, 0.0026, &mut b);
+        assert_eq!(count(&b[..f.midi_count]).1, 5);
+        assert_eq!((r.active_note_count(), r.sounding_pads()), (0, 0));
+        // release_all (preset switch)
+        let mut r = ControlRouter::new();
+        let mut s = snap();
+        s.set_button(ControlId::DpadUp, true);
+        r.process(&s, &p, 0.0026, &mut b);
+        let n = r.release_all(&mut b);
+        assert_eq!(count(&b[..n]).1, 4);
+        assert!(matches!(b[n - 1], MidiEvent::AllNotesOff { .. }));
+        assert_eq!((r.active_note_count(), r.sounding_pads()), (0, 0));
+        // block held pads: no retrigger until released
+        r.block_held_pads(s.buttons);
+        assert_eq!(r.process(&s, &p, 0.0026, &mut b).midi_count, 0);
+        s = snap();
+        r.process(&s, &p, 0.0026, &mut b);
+        s.set_button(ControlId::DpadUp, true);
+        let f = r.process(&s, &p, 0.0026, &mut b);
+        assert_eq!(count(&b[..f.midi_count]).0, 4);
+        // disconnect
+        s.connected = false;
+        let f = r.process(&s, &p, 0.0026, &mut b);
+        assert_eq!(count(&b[..f.midi_count]).1, 4);
+    }
+
+    #[test]
+    fn chord_with_small_buffer_is_stuck_note_safe() {
+        let mut r = ControlRouter::new();
+        let p = chord_preset();
+        let mut tiny = [MidiEvent::AllNotesOff { ch: 0 }; 2];
+        let mut s = snap();
+        s.set_button(ControlId::Cross, true);
+        let f = r.process(&s, &p, 0.0026, &mut tiny);
+        assert_eq!(f.midi_count, 2);
+        assert_eq!(r.active_note_count(), r.pad_notes(0).len());
+        s = snap();
+        for _ in 0..8 {
+            r.process(&s, &p, 0.0026, &mut tiny);
+        }
+        assert_eq!((r.active_note_count(), r.sounding_pads()), (0, 0));
+    }
+
+    #[test]
+    fn chord_degree_counts_only_synth_pads_and_sampler_pads_play_single_notes() {
+        let mut r = ControlRouter::new();
+        let mut p = chord_preset();
+        for i in 0..4 {
+            p.pads[i].role = pulsepad_core::PadRole::Sampler;
+        }
+        let mut b = buf();
+        let mut s = snap();
+        s.set_button(ControlId::Cross, true);
+        s.set_button(ControlId::DpadUp, true);
+        r.process(&s, &p, 0.0026, &mut b);
+        assert_eq!(r.pad_notes(0).len(), 1);
+        assert_eq!(r.pad_notes(4), &[60, 64, 67, 71]); // first synth pad = degree 0
+    }
+
+    #[test]
+    fn l1_r1_shift_octaves_when_enabled() {
+        let mut r = ControlRouter::new();
+        let mut p = chord_preset();
+        p.octave_shift = true;
+        let mut b = buf();
+        let mut s = snap();
+        s.set_button(ControlId::R1, true);
+        s.set_button(ControlId::Cross, true);
+        r.process(&s, &p, 0.0026, &mut b);
+        assert_eq!(r.pad_notes(0), &[72, 76, 79, 83]);
+        // release uses stored notes even after the shift button is gone
+        s = snap();
+        let f = r.process(&s, &p, 0.0026, &mut b);
+        assert_eq!(count(&b[..f.midi_count]).1, 4);
     }
 }

@@ -3,7 +3,7 @@ use pulsepad_core::{CurveKind, ScaleKind as CoreScale};
 /// Scales and diatonic chord voicings. `Chord7th`/`Chord9th` stack thirds on the
 /// major-scale degree selected by the pad index.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub enum ScaleKind {
+pub enum QuantScale {
     Chromatic,
     #[default]
     Major,
@@ -16,14 +16,18 @@ pub enum ScaleKind {
     Chord9th,
 }
 
-impl From<CoreScale> for ScaleKind {
+impl From<CoreScale> for QuantScale {
     fn from(s: CoreScale) -> Self {
         match s {
-            CoreScale::Chromatic => ScaleKind::Chromatic,
-            CoreScale::Major => ScaleKind::Major,
-            CoreScale::Minor => ScaleKind::NaturalMinor,
-            CoreScale::PentatonicMajor => ScaleKind::PentatonicMajor,
-            CoreScale::PentatonicMinor => ScaleKind::PentatonicMinor,
+            CoreScale::Chromatic => QuantScale::Chromatic,
+            CoreScale::Major => QuantScale::Major,
+            CoreScale::Minor => QuantScale::NaturalMinor,
+            CoreScale::PentatonicMajor => QuantScale::PentatonicMajor,
+            CoreScale::PentatonicMinor => QuantScale::PentatonicMinor,
+            CoreScale::Dorian => QuantScale::Dorian,
+            CoreScale::Phrygian => QuantScale::Phrygian,
+            CoreScale::Chord7th => QuantScale::Chord7th,
+            CoreScale::Chord9th => QuantScale::Chord9th,
         }
     }
 }
@@ -36,17 +40,21 @@ const PHRYGIAN: &[u8] = &[0, 1, 3, 5, 7, 8, 10];
 const PENT_MAJ: &[u8] = &[0, 2, 4, 7, 9];
 const PENT_MIN: &[u8] = &[0, 3, 5, 7, 10];
 
-impl ScaleKind {
+impl QuantScale {
+    pub fn is_chord(self) -> bool {
+        matches!(self, QuantScale::Chord7th | QuantScale::Chord9th)
+    }
+
     /// Semitone offsets within one octave (chords use the major scale).
     pub fn intervals(self) -> &'static [u8] {
         match self {
-            ScaleKind::Chromatic => CHROMATIC,
-            ScaleKind::Major | ScaleKind::Chord7th | ScaleKind::Chord9th => MAJOR,
-            ScaleKind::NaturalMinor => MINOR,
-            ScaleKind::Dorian => DORIAN,
-            ScaleKind::Phrygian => PHRYGIAN,
-            ScaleKind::PentatonicMajor => PENT_MAJ,
-            ScaleKind::PentatonicMinor => PENT_MIN,
+            QuantScale::Chromatic => CHROMATIC,
+            QuantScale::Major | QuantScale::Chord7th | QuantScale::Chord9th => MAJOR,
+            QuantScale::NaturalMinor => MINOR,
+            QuantScale::Dorian => DORIAN,
+            QuantScale::Phrygian => PHRYGIAN,
+            QuantScale::PentatonicMajor => PENT_MAJ,
+            QuantScale::PentatonicMinor => PENT_MIN,
         }
     }
 
@@ -80,7 +88,7 @@ impl SmallNoteSet {
     pub fn as_slice(&self) -> &[u8] {
         &self.notes[..(self.len as usize).min(4)]
     }
-    fn push(&mut self, n: u8) {
+    pub(crate) fn push(&mut self, n: u8) {
         if (self.len as usize) < 4 {
             self.notes[self.len as usize] = n;
             self.len += 1;
@@ -100,12 +108,12 @@ impl ScaleQuantizer {
     /// Notes for a pad. Scales yield one note (pad index = scale degree, wrapping
     /// upward by octaves); chord kinds yield a 4-note diatonic voicing.
     /// 7th = degrees 0,2,4,6; 9th = degrees 0,2,6,8 (5th omitted to fit 4 notes).
-    pub fn notes_for_pad(root: u8, scale: ScaleKind, octave: i8, pad_idx: usize) -> SmallNoteSet {
+    pub fn notes_for_pad(root: u8, scale: QuantScale, octave: i8, pad_idx: usize) -> SmallNoteSet {
         let iv = scale.intervals();
         let mut set = SmallNoteSet::default();
         let offsets: &[usize] = match scale {
-            ScaleKind::Chord7th => &[0, 2, 4, 6],
-            ScaleKind::Chord9th => &[0, 2, 6, 8],
+            QuantScale::Chord7th => &[0, 2, 4, 6],
+            QuantScale::Chord9th => &[0, 2, 6, 8],
             _ => &[0],
         };
         for off in offsets {
@@ -161,16 +169,16 @@ mod tests {
 
     #[test]
     fn scale_quantizer_locks_phrygian_and_chord9th_without_out_of_range_midi() {
-        let notes = ScaleQuantizer::notes_for_pad(66, ScaleKind::Chord9th, 0, 2); // F#
+        let notes = ScaleQuantizer::notes_for_pad(66, QuantScale::Chord9th, 0, 2); // F#
         assert!(notes.len >= 3);
         assert!(notes.as_slice().iter().all(|&n| n <= 127));
-        let p = ScaleQuantizer::notes_for_pad(60, ScaleKind::Phrygian, 0, 1);
+        let p = ScaleQuantizer::notes_for_pad(60, QuantScale::Phrygian, 0, 1);
         assert_eq!(p.as_slice(), &[61]); // b2
     }
 
     #[test]
     fn extreme_inputs_never_exceed_127() {
-        for scale in [ScaleKind::Chord9th, ScaleKind::Chord7th, ScaleKind::Major] {
+        for scale in [QuantScale::Chord9th, QuantScale::Chord7th, QuantScale::Major] {
             for pad in 0..64 {
                 let s = ScaleQuantizer::notes_for_pad(127, scale, 5, pad);
                 assert!(s.as_slice().iter().all(|&n| n <= 127));
@@ -182,15 +190,15 @@ mod tests {
 
     #[test]
     fn chord7th_on_c_major_is_cmaj7() {
-        let s = ScaleQuantizer::notes_for_pad(60, ScaleKind::Chord7th, 0, 0);
+        let s = ScaleQuantizer::notes_for_pad(60, QuantScale::Chord7th, 0, 0);
         assert_eq!(s.as_slice(), &[60, 64, 67, 71]);
     }
 
     #[test]
     fn snap_lands_on_scale_tones() {
-        assert_eq!(ScaleKind::Major.snap(60, 61), 60); // tie goes down
-        assert_eq!(ScaleKind::Major.snap(60, 62), 62);
-        assert_eq!(ScaleKind::Chromatic.snap(60, 61), 61);
-        assert_eq!(ScaleKind::Major.snap(60, 127), 127 - 0); // G9 is in C major
+        assert_eq!(QuantScale::Major.snap(60, 61), 60); // tie goes down
+        assert_eq!(QuantScale::Major.snap(60, 62), 62);
+        assert_eq!(QuantScale::Chromatic.snap(60, 61), 61);
+        assert_eq!(QuantScale::Major.snap(60, 127), 127 - 0); // G9 is in C major
     }
 }

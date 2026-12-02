@@ -1,3 +1,4 @@
+use crate::controller::TriggerProfile;
 use crate::mapping::{CurveKind, ModSlot};
 use serde::{Deserialize, Serialize};
 
@@ -14,27 +15,60 @@ pub enum Waveform {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SynthParams {
+    /// Legacy selector; the synth oscillator is driven by `wave_morph`.
     pub waveform: Waveform,
     pub attack_s: f32,
     pub release_s: f32,
     pub volume: f32,
+    /// Oscillator morph `0..=3`: saw -> pulse -> sine -> 2-op FM.
+    pub wave_morph: f32,
+    /// Sub oscillator level `0..=1`.
+    pub sub_level: f32,
+    /// Unison detune in cents (`0..=50`).
+    pub unison_detune_cents: f32,
+    pub decay_s: f32,
+    /// Sustain level `0..=1`.
+    pub sustain: f32,
 }
 impl Default for SynthParams {
     fn default() -> Self {
-        Self { waveform: Waveform::Saw, attack_s: 0.01, release_s: 0.3, volume: 0.7 }
+        Self {
+            waveform: Waveform::Saw,
+            attack_s: 0.01,
+            release_s: 0.3,
+            volume: 0.7,
+            wave_morph: 0.0,
+            sub_level: 0.25,
+            unison_detune_cents: 7.0,
+            decay_s: 0.1,
+            sustain: 0.8,
+        }
     }
 }
 
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FilterMode {
+    #[default]
+    LowPass,
+    BandPass,
+    HighPass,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct FilterParams {
     pub cutoff_hz: f32,
     pub resonance: f32,
     pub drive: f32,
+    pub mode: FilterMode,
+    /// `false` = 12 dB/oct, `true` = 24 dB/oct.
+    pub slope_24db: bool,
 }
 impl Default for FilterParams {
     fn default() -> Self {
-        Self { cutoff_hz: 4000.0, resonance: 0.2, drive: 0.0 }
+        Self { cutoff_hz: 4000.0, resonance: 0.2, drive: 0.0, mode: FilterMode::LowPass, slope_24db: false }
     }
 }
 
@@ -51,9 +85,12 @@ impl Default for SamplerParams {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct FxParams {
     /// 16.0 = bitcrusher off.
     pub bitcrush_bits: f32,
+    /// Sample-rate reduction factor `0.01..=1.0`; 1.0 = full rate (off).
+    pub bitcrush_rate: f32,
     pub delay_time_s: f32,
     pub delay_feedback: f32,
     pub delay_wet: f32,
@@ -61,16 +98,18 @@ pub struct FxParams {
 }
 impl Default for FxParams {
     fn default() -> Self {
-        Self { bitcrush_bits: 16.0, delay_time_s: 0.35, delay_feedback: 0.3, delay_wet: 0.1, reverb_wet: 0.1 }
+        Self { bitcrush_bits: 16.0, bitcrush_rate: 1.0, delay_time_s: 0.35, delay_feedback: 0.3, delay_wet: 0.1, reverb_wet: 0.1 }
     }
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HapticMode {
-    Off,
     #[default]
-    Pulse,
-    Texture,
+    Off,
+    /// Low-frequency rumble follows the sub-bass energy of the output.
+    SubBassFollower,
+    /// Short rumble pulse on every pad hit.
+    PadHits,
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,15 +120,45 @@ pub enum ScaleKind {
     Minor,
     PentatonicMajor,
     PentatonicMinor,
+    Dorian,
+    Phrygian,
+    /// Pads play diatonic 7th chords (degree = pad position among synth pads).
+    Chord7th,
+    /// Pads play diatonic 9th chords (5th omitted).
+    Chord9th,
+}
+
+impl ScaleKind {
+    pub fn is_chord(self) -> bool {
+        matches!(self, ScaleKind::Chord7th | ScaleKind::Chord9th)
+    }
+}
+
+/// What a pad triggers.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PadRole {
+    /// Poly synth note / chord.
+    #[default]
+    Synth,
+    /// WAV sample slot (same index as the pad).
+    Sampler,
+    Both,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PadConfig {
     pub midi_note: u8,
     pub curve: CurveKind,
+    #[serde(default)]
+    pub role: PadRole,
+}
+
+fn default_lightbar() -> [u8; 3] {
+    [255, 140, 0]
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Preset {
     pub name: String,
     pub mute_internal_audio: bool,
@@ -104,6 +173,38 @@ pub struct Preset {
     pub mod_slots: Vec<ModSlot>,
     /// Always `PAD_COUNT` entries.
     pub pads: Vec<PadConfig>,
+    /// L1 / R1 shift pad notes one octave down / up while held.
+    pub octave_shift: bool,
+    /// Held synth drone (root MIDI note + fifth + octave), no pad needed.
+    pub drone_note: Option<u8>,
+    pub l2_trigger: TriggerProfile,
+    pub r2_trigger: TriggerProfile,
+    /// Base lightbar colour; scaled by output level.
+    pub lightbar_rgb: [u8; 3],
+    /// Slow breathing on top of the audio-reactive level.
+    pub lightbar_breathe: bool,
+}
+
+pub fn default_pad(i: usize) -> PadConfig {
+    PadConfig { midi_note: 36u8.saturating_add(i as u8), curve: CurveKind::Linear, role: PadRole::Synth }
+}
+
+impl Preset {
+    /// Force `mod_slots` to `MOD_SLOT_COUNT` and `pads` to `PAD_COUNT` (truncate / pad with defaults).
+    pub fn normalized(mut self) -> Self {
+        self.mod_slots.truncate(MOD_SLOT_COUNT);
+        self.mod_slots.resize(MOD_SLOT_COUNT, ModSlot::default());
+        self.pads.truncate(PAD_COUNT);
+        while self.pads.len() < PAD_COUNT {
+            let i = self.pads.len();
+            self.pads.push(default_pad(i));
+        }
+        self
+    }
+
+    pub fn has_valid_lengths(&self) -> bool {
+        self.mod_slots.len() == MOD_SLOT_COUNT && self.pads.len() == PAD_COUNT
+    }
 }
 
 impl Default for Preset {
@@ -119,9 +220,13 @@ impl Default for Preset {
             sampler: SamplerParams::default(),
             fx: FxParams::default(),
             mod_slots: vec![ModSlot::default(); MOD_SLOT_COUNT],
-            pads: (0..PAD_COUNT)
-                .map(|i| PadConfig { midi_note: 36 + i as u8, curve: CurveKind::Linear })
-                .collect(),
+            pads: (0..PAD_COUNT).map(default_pad).collect(),
+            octave_shift: false,
+            drone_note: None,
+            l2_trigger: TriggerProfile::Off,
+            r2_trigger: TriggerProfile::Off,
+            lightbar_rgb: default_lightbar(),
+            lightbar_breathe: false,
         }
     }
 }
@@ -144,6 +249,33 @@ mod tests {
         let json_str = serde_json::to_string(&preset).expect("json serialize");
         let from_json: Preset = serde_json::from_str(&json_str).expect("json deserialize");
         assert_eq!(from_json, preset);
+    }
+
+    #[test]
+    fn normalized_pads_and_truncates_to_fixed_lengths() {
+        let mut p = Preset::default();
+        p.mod_slots.truncate(3);
+        p.pads.truncate(2);
+        assert!(!p.has_valid_lengths());
+        let n = p.normalized();
+        assert!(n.has_valid_lengths());
+        let mut big = Preset::default();
+        big.mod_slots.resize(40, ModSlot::default());
+        big.pads.resize(20, default_pad(0));
+        assert!(big.normalized().has_valid_lengths());
+    }
+
+    #[test]
+    fn old_preset_without_new_fields_deserializes_with_defaults() {
+        let json = serde_json::to_value(Preset::default()).unwrap();
+        let mut obj = json.as_object().unwrap().clone();
+        obj.remove("octave_shift");
+        obj.remove("l2_trigger");
+        let mut synth = obj["synth"].as_object().unwrap().clone();
+        synth.remove("wave_morph");
+        obj.insert("synth".into(), synth.into());
+        let p: Preset = serde_json::from_value(obj.into()).unwrap();
+        assert_eq!(p, Preset::default());
     }
 
     #[test]
