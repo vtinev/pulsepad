@@ -333,6 +333,25 @@ mod tests {
     }
 
     #[test]
+    fn reverb_size_punch_and_balance_are_host_params() {
+        use pulsepad_ui::ParamChange as C;
+        let a = PulsePadParams::default();
+        let ids: std::collections::HashSet<_> =
+            a.param_map().iter().map(|(id, _, _)| id.clone()).collect();
+        for id in ["rev_size", "smp_punch", "smp_bal"] {
+            assert!(ids.contains(id), "missing {id}");
+        }
+        let mut w = DirectWriter;
+        assert!(a.write_change(&mut w, &C::ReverbSize(0.9)));
+        assert!(a.write_change(&mut w, &C::SamplerPunch(0.7)));
+        assert!(a.write_change(&mut w, &C::SamplerBalance(-0.4)));
+        let p = a.effective_preset();
+        assert!((p.fx.reverb_size - 0.9).abs() < 1e-3);
+        assert!((p.sampler.punch - 0.7).abs() < 1e-3);
+        assert!((p.sampler.balance + 0.4).abs() < 1e-3);
+    }
+
+    #[test]
     fn plugin_metadata_matches_the_spec() {
         assert_eq!(PulsePadPlugin::CLAP_ID, "org.pulsepad.instrument");
         assert_eq!(PulsePadPlugin::VST3_CLASS_ID.len(), 16);
@@ -980,6 +999,7 @@ mod tests {
                 T::DelayTime => 12,
                 T::Pan => 13,
                 T::Stutter => 14,
+                T::ReverbSize => 15,
             }
         }
         for (i, s) in params::MOD_SOURCES.iter().enumerate() {
@@ -989,6 +1009,6 @@ mod tests {
             assert_eq!(tgt(*t), i);
         }
         assert_eq!(params::MOD_SOURCES.len(), 15);
-        assert_eq!(params::MOD_TARGETS.len(), 15);
+        assert_eq!(params::MOD_TARGETS.len(), 16);
     }
 }

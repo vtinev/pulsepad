@@ -147,7 +147,7 @@ const SOURCES: [ModSource; 15] = [
     ModSource::Touch2X,
     ModSource::Touch2Y,
 ];
-const TARGETS: [ModTarget; 15] = [
+const TARGETS: [ModTarget; 16] = [
     ModTarget::None,
     ModTarget::Pitch,
     ModTarget::Volume,
@@ -163,6 +163,7 @@ const TARGETS: [ModTarget; 15] = [
     ModTarget::DelayTime,
     ModTarget::Pan,
     ModTarget::Stutter,
+    ModTarget::ReverbSize,
 ];
 const CURVES: [(CurveKind, &str); 5] = [
     (CurveKind::Linear, "Linear"),
@@ -733,14 +734,12 @@ fn inspector(ui: &mut Ui, local: &mut UiLocal, st: &UiViewState, out: &mut Vec<U
 }
 
 /// ARP chip; when on, division and pattern chips plus BPM, Gate and Octaves sliders.
+/// Arpeggiator settings, shown only while ARP (on the Bay 01 title line) is on.
 fn arp_controls(ui: &mut Ui, arp: &ArpParams, out: &mut Vec<UiAction>) {
+    if !arp.enabled {
+        return;
+    }
     ui.horizontal_wrapped(|ui| {
-        if chip(ui, "ARP", arp.enabled).clicked() {
-            out.push(UiAction::UpdateParam(ParamChange::ArpEnabled(!arp.enabled)));
-        }
-        if !arp.enabled {
-            return;
-        }
         for (d, name) in [
             (ArpDivision::Quarter, "1/4"),
             (ArpDivision::Eighth, "1/8"),
@@ -760,9 +759,6 @@ fn arp_controls(ui: &mut Ui, arp: &ArpParams, out: &mut Vec<UiAction>) {
             }
         }
     });
-    if !arp.enabled {
-        return;
-    }
     param(
         ui,
         out,
@@ -964,7 +960,13 @@ pub fn rack(ui: &mut Ui, st: &UiViewState, out: &mut Vec<UiAction>) -> Vec<(Rect
     ui.allocate_rect(area, Sense::hover());
     {
         reports.push(bay(&mut cols[0], 0, |ui| {
-            module_header(ui, "Bay 01 - Poly Synth");
+            module_header_with(ui, "Bay 01 - Poly Synth", |ui| {
+                if chip(ui, "ARP", p.arp.enabled).clicked() {
+                    out.push(UiAction::UpdateParam(ParamChange::ArpEnabled(
+                        !p.arp.enabled,
+                    )));
+                }
+            });
             const MORPH: [&str; 4] = ["Saw", "Pulse", "Sine", "2-Op FM"];
             let m = p.synth.wave_morph.clamp(0.0, 3.0);
             ui.horizontal_wrapped(|ui| {
@@ -993,6 +995,26 @@ pub fn rack(ui: &mut Ui, st: &UiViewState, out: &mut Vec<UiAction>) -> Vec<(Rect
                 "s",
                 3,
                 ParamChange::Attack,
+            );
+            param(
+                ui,
+                out,
+                "Decay",
+                p.synth.decay_s,
+                (0.0, 2.0),
+                "s",
+                2,
+                ParamChange::Decay,
+            );
+            param(
+                ui,
+                out,
+                "Sustain",
+                p.synth.sustain,
+                (0.0, 1.0),
+                "",
+                2,
+                ParamChange::Sustain,
             );
             param(
                 ui,
@@ -1072,6 +1094,16 @@ pub fn rack(ui: &mut Ui, st: &UiViewState, out: &mut Vec<UiAction>) -> Vec<(Rect
             param(
                 ui,
                 out,
+                "Punch",
+                p.sampler.punch,
+                (0.0, 1.0),
+                "",
+                2,
+                ParamChange::SamplerPunch,
+            );
+            param(
+                ui,
+                out,
                 "Pitch",
                 p.sampler.pitch_semitones,
                 (-12.0, 12.0),
@@ -1082,22 +1114,12 @@ pub fn rack(ui: &mut Ui, st: &UiViewState, out: &mut Vec<UiAction>) -> Vec<(Rect
             param(
                 ui,
                 out,
-                "Decay",
-                p.synth.decay_s,
-                (0.0, 2.0),
-                "s",
-                2,
-                ParamChange::Decay,
-            );
-            param(
-                ui,
-                out,
-                "Sustain",
-                p.synth.sustain,
-                (0.0, 1.0),
+                "Balance",
+                p.sampler.balance,
+                (-1.0, 1.0),
                 "",
                 2,
-                ParamChange::Sustain,
+                ParamChange::SamplerBalance,
             );
         }));
         reports.push(bay(&mut cols[3], 3, |ui| {
@@ -1151,6 +1173,16 @@ pub fn rack(ui: &mut Ui, st: &UiViewState, out: &mut Vec<UiAction>) -> Vec<(Rect
                 "",
                 2,
                 ParamChange::ReverbWet,
+            );
+            param(
+                ui,
+                out,
+                "Reverb size",
+                p.fx.reverb_size,
+                (0.0, 1.0),
+                "",
+                2,
+                ParamChange::ReverbSize,
             );
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Haptic").size(9.5).color(TEXT_DIM));

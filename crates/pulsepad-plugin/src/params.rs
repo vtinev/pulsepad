@@ -129,7 +129,7 @@ pub const MOD_SOURCES: [ModSource; 15] = [
     ModSource::Touch2Y,
 ];
 
-pub const MOD_TARGETS: [ModTarget; 15] = [
+pub const MOD_TARGETS: [ModTarget; 16] = [
     ModTarget::None,
     ModTarget::Pitch,
     ModTarget::Volume,
@@ -145,6 +145,7 @@ pub const MOD_TARGETS: [ModTarget; 15] = [
     ModTarget::DelayTime,
     ModTarget::Pan,
     ModTarget::Stutter,
+    ModTarget::ReverbSize,
 ];
 
 #[derive(Enum, Debug, Copy, Clone, PartialEq, Eq)]
@@ -398,6 +399,10 @@ pub struct PulsePadParams {
     pub sampler_start: FloatParam,
     #[id = "smp_pitch"]
     pub sampler_pitch: FloatParam,
+    #[id = "smp_punch"]
+    pub sampler_punch: FloatParam,
+    #[id = "smp_bal"]
+    pub sampler_balance: FloatParam,
 
     #[id = "crush_bits"]
     pub bitcrush_bits: FloatParam,
@@ -411,6 +416,8 @@ pub struct PulsePadParams {
     pub delay_wet: FloatParam,
     #[id = "rev_wet"]
     pub reverb_wet: FloatParam,
+    #[id = "rev_size"]
+    pub reverb_size: FloatParam,
 
     /// 16 fixed slots (`mod_en_1`, `mod_depth_1`, ... via the `mod` group).
     #[nested(array, group = "Mod")]
@@ -473,12 +480,15 @@ impl PulsePadParams {
             slope_24db: BoolParam::new("Filter 24 dB/oct", f.slope_24db),
             sampler_start: unit_pct(float("Sample Start", sm.start, 0.0, 1.0)),
             sampler_pitch: float("Sample Pitch", sm.pitch_semitones, -12.0, 12.0).with_unit(" st"),
+            sampler_punch: unit_pct(float("Sample Punch", sm.punch, 0.0, 1.0)),
+            sampler_balance: float("Synth/Sample Balance", sm.balance, -1.0, 1.0),
             bitcrush_bits: float("Bitcrush Bits", fx.bitcrush_bits, 1.0, 16.0),
             bitcrush_rate: float("Bitcrush Rate", fx.bitcrush_rate, 0.01, 1.0),
             delay_time: seconds("Delay Time", fx.delay_time_s, 0.0, 2.0),
             delay_feedback: unit_pct(float("Delay Feedback", fx.delay_feedback, 0.0, 0.95)),
             delay_wet: unit_pct(float("Delay Mix", fx.delay_wet, 0.0, 1.0)),
             reverb_wet: unit_pct(float("Reverb Mix", fx.reverb_wet, 0.0, 1.0)),
+            reverb_size: unit_pct(float("Reverb Size", fx.reverb_size, 0.0, 1.0)),
             mod_slots: std::array::from_fn(|i| {
                 ModSlotParams::new(i, p.mod_slots.get(i).copied().unwrap_or_default())
             }),
@@ -506,12 +516,15 @@ impl PulsePadParams {
         p.filter.slope_24db = self.slope_24db.value();
         p.sampler.start = self.sampler_start.value();
         p.sampler.pitch_semitones = self.sampler_pitch.value();
+        p.sampler.punch = self.sampler_punch.value();
+        p.sampler.balance = self.sampler_balance.value();
         p.fx.bitcrush_bits = self.bitcrush_bits.value();
         p.fx.bitcrush_rate = self.bitcrush_rate.value();
         p.fx.delay_time_s = self.delay_time.value();
         p.fx.delay_feedback = self.delay_feedback.value();
         p.fx.delay_wet = self.delay_wet.value();
         p.fx.reverb_wet = self.reverb_wet.value();
+        p.fx.reverb_size = self.reverb_size.value();
         p.mod_slots.resize(MOD_SLOT_COUNT, Default::default());
         for (slot, m) in p.mod_slots.iter_mut().zip(self.mod_slots.iter()) {
             slot.enabled = m.enable.value();
@@ -563,12 +576,15 @@ impl PulsePadParams {
         w.boolean(&self.slope_24db, p.filter.slope_24db);
         w.float(&self.sampler_start, p.sampler.start);
         w.float(&self.sampler_pitch, p.sampler.pitch_semitones);
+        w.float(&self.sampler_punch, p.sampler.punch);
+        w.float(&self.sampler_balance, p.sampler.balance);
         w.float(&self.bitcrush_bits, p.fx.bitcrush_bits);
         w.float(&self.bitcrush_rate, p.fx.bitcrush_rate);
         w.float(&self.delay_time, p.fx.delay_time_s);
         w.float(&self.delay_feedback, p.fx.delay_feedback);
         w.float(&self.delay_wet, p.fx.delay_wet);
         w.float(&self.reverb_wet, p.fx.reverb_wet);
+        w.float(&self.reverb_size, p.fx.reverb_size);
         for (i, m) in self.mod_slots.iter().enumerate() {
             let s = p.mod_slots.get(i).copied().unwrap_or_default();
             w.boolean(&m.enable, s.enabled);
@@ -599,11 +615,14 @@ impl PulsePadParams {
             C::FilterSlope24(b) => w.boolean(&self.slope_24db, *b),
             C::SamplerStart(v) => w.float(&self.sampler_start, *v),
             C::SamplerPitch(v) => w.float(&self.sampler_pitch, *v),
+            C::SamplerPunch(v) => w.float(&self.sampler_punch, *v),
+            C::SamplerBalance(v) => w.float(&self.sampler_balance, *v),
             C::BitcrushBits(v) => w.float(&self.bitcrush_bits, *v),
             C::BitcrushRate(v) => w.float(&self.bitcrush_rate, *v),
             C::DelayTime(v) => w.float(&self.delay_time, *v),
             C::DelayWet(v) => w.float(&self.delay_wet, *v),
             C::ReverbWet(v) => w.float(&self.reverb_wet, *v),
+            C::ReverbSize(v) => w.float(&self.reverb_size, *v),
             C::Haptics(h) => w.enumerated(&self.haptics, (*h).into()),
             C::ModEnabled { slot, enabled } => match self.mod_slots.get(*slot) {
                 Some(m) => w.boolean(&m.enable, *enabled),

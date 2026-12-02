@@ -166,7 +166,7 @@ pub fn factory_presets() -> Vec<Preset> {
                 (Src::Touch2X, Tgt::DelayWet, 0.6),
                 (Src::Touch2Y, Tgt::DelayFeedback, 0.3),
                 (Src::GyroPitch, Tgt::FilterCutoff, 0.7),
-                (Src::GyroRoll, Tgt::ReverbWet, 0.6),
+                (Src::GyroRoll, Tgt::ReverbSize, 0.6),
                 (Src::GyroYaw, Tgt::Pan, 0.5),
             ]),
             pads: pads([57, 60, 62, 64, 67, 69, 72, 74], [Y; 8]),

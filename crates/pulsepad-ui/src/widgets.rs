@@ -11,12 +11,18 @@ pub fn caption(ui: &mut Ui, text: &str) {
 
 /// Module header: dim caption plus bay/section number.
 pub fn module_header(ui: &mut Ui, title: &str) {
+    module_header_with(ui, title, |_| {});
+}
+
+/// Module header with extra widgets right-aligned on the title line.
+pub fn module_header_with(ui: &mut Ui, title: &str, right: impl FnOnce(&mut Ui)) {
     ui.horizontal(|ui| {
         ui.label(
             RichText::new(title.to_uppercase())
                 .size(10.0)
                 .color(HEADER_TEXT),
         );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), right);
     });
     let r = ui.available_rect_before_wrap();
     ui.painter()

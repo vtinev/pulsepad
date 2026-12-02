@@ -164,6 +164,7 @@ pub enum ModTarget {
     DelayTime,
     Pan,
     Stutter,
+    ReverbSize,
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

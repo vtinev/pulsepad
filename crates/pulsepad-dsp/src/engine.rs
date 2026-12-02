@@ -524,6 +524,8 @@ impl AudioEngine {
                 + 0.5 * mv(ModTarget::DelayFeedback),
             delay_wet: finite_or(p.fx.delay_wet, 0.1) + 0.5 * mv(ModTarget::DelayWet),
             reverb_wet: finite_or(p.fx.reverb_wet, 0.1) + 0.5 * mv(ModTarget::ReverbWet),
+            reverb_size: (finite_or(p.fx.reverb_size, 0.5) + 0.5 * mv(ModTarget::ReverbSize))
+                .clamp(0.0, 1.0),
         };
         let sampler_p = SamplerParams {
             sample_path: None,
@@ -531,9 +533,13 @@ impl AudioEngine {
             pitch_semitones: finite_or(p.sampler.pitch_semitones, 0.0)
                 + 12.0 * mv(ModTarget::SamplerPitch)
                 + 12.0 * mv(ModTarget::Pitch),
+            punch: p.sampler.punch,
+            balance: p.sampler.balance,
         };
         let pan = mv(ModTarget::Pan).clamp(-1.0, 1.0);
         let gain = pulsepad_core::sanitize_output_gain(p.output_gain);
+        let balance = finite_or(p.sampler.balance, 0.0).clamp(-1.0, 1.0);
+        let (synth_g, sampler_g) = ((1.0 - balance).min(1.0), (1.0 + balance).min(1.0));
         let stutter_amount = mv(ModTarget::Stutter);
         let bpm = self.router.tempo(p.arp.normalized().bpm);
         let bpm = if bpm.is_finite() {
@@ -549,7 +555,10 @@ impl AudioEngine {
             for i in 0..n {
                 let (sl, sr) = self.synth.next_stereo(&synth_p);
                 let (kl, kr) = self.sampler.next_stereo(&sampler_p);
-                let (mut l, mut r) = ((sl + kl) * 0.8, (sr + kr) * 0.8);
+                let (mut l, mut r) = (
+                    (sl * synth_g + kl * sampler_g) * 0.8,
+                    (sr * synth_g + kr * sampler_g) * 0.8,
+                );
                 if pan > 0.0 {
                     l *= 1.0 - pan;
                 } else {
@@ -1546,6 +1555,40 @@ mod tests {
             let tel = run_blocks(&mut e, &snap(), &mut o, 5, &mut t);
             assert_eq!(tel.pad_mask, 0, "case {case}");
         }
+    }
+
+    #[test]
+    fn balance_mutes_one_side_only() {
+        use pulsepad_core::PadRole;
+        let render = |role: PadRole, balance: f32| -> Vec<f32> {
+            let (mut e, _rx) = engine();
+            let mut p = Preset::default();
+            p.pads[0].role = role;
+            p.sampler.balance = balance;
+            e.load_preset(p);
+            let mut o = Out::new();
+            let mut held = snap();
+            held.set_button(ControlId::Cross, true);
+            let (mut l, mut r) = (vec![0.0; 256], vec![0.0; 256]);
+            let mut out = Vec::new();
+            for _ in 0..40 {
+                e.process_block(&held, &mut l, &mut r, &mut o.midi);
+                out.extend_from_slice(&l);
+            }
+            out
+        };
+        let both = render(PadRole::Both, 0.0);
+        let synth = render(PadRole::Synth, 0.0);
+        let sampler = render(PadRole::Sampler, 0.0);
+        assert_ne!(both, synth);
+        assert_ne!(both, sampler);
+        assert_eq!(
+            render(PadRole::Both, -1.0),
+            synth,
+            "-1 silences the sampler"
+        );
+        assert_eq!(render(PadRole::Both, 1.0), sampler, "+1 silences the synth");
+        assert_eq!(render(PadRole::Both, f32::NAN), both, "NaN acts as 0");
     }
 
     #[test]

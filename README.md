@@ -123,7 +123,7 @@ the (smoothed) value changes by at least one 7-bit step (pitch bend: 0.002):
 | Filter resonance | CC 71 | Bitcrush | CC 17 |
 | Filter cutoff | CC 74 | Delay feedback | CC 18 |
 | Delay time | CC 19 | Sampler start / pitch | CC 20 / CC 21 |
-| Stutter | CC 22 | | |
+| Stutter | CC 22 | Reverb size | CC 23 |
 
 CC values are the modulation value clamped to 0..1, with these exceptions. Pan, filter cutoff
 and filter resonance map -1..1 to 0..127 and rest at 64. Volume rests at 100, so letting go of a

@@ -79,10 +79,15 @@ impl Default for FilterParams {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SamplerParams {
     pub sample_path: Option<String>,
     pub start: f32,
     pub pitch_semitones: f32,
+    /// Extra attack gain `0..=1`: `1 + 2 * punch * exp(-t / 15 ms)`. 0 = off.
+    pub punch: f32,
+    /// Synth/sampler mix `-1..=1`: -1 = synth only, 0 = both at full level, 1 = sampler only.
+    pub balance: f32,
 }
 impl Default for SamplerParams {
     fn default() -> Self {
@@ -90,6 +95,8 @@ impl Default for SamplerParams {
             sample_path: None,
             start: 0.0,
             pitch_semitones: 0.0,
+            punch: 0.0,
+            balance: 0.0,
         }
     }
 }
@@ -105,6 +112,8 @@ pub struct FxParams {
     pub delay_feedback: f32,
     pub delay_wet: f32,
     pub reverb_wet: f32,
+    /// Room size `0..=1`; comb feedback is `0.70 + 0.28 * size` (0.5 = the original room).
+    pub reverb_size: f32,
 }
 impl Default for FxParams {
     fn default() -> Self {
@@ -115,6 +124,7 @@ impl Default for FxParams {
             delay_feedback: 0.3,
             delay_wet: 0.1,
             reverb_wet: 0.1,
+            reverb_size: 0.5,
         }
     }
 }
@@ -316,6 +326,10 @@ impl Preset {
             self.pads.push(default_pad(i));
         }
         self.output_gain = sanitize_output_gain(self.output_gain);
+        let unit = |x: f32, nan: f32, lo: f32| if x.is_finite() { x.clamp(lo, 1.0) } else { nan };
+        self.fx.reverb_size = unit(self.fx.reverb_size, 0.5, 0.0);
+        self.sampler.punch = unit(self.sampler.punch, 0.0, 0.0);
+        self.sampler.balance = unit(self.sampler.balance, 0.0, -1.0);
         // Keep the last entry per control, in order of those last entries.
         let mut shapes: Vec<(ControlId, ControlShape)> = Vec::new();
         for (i, (c, sh)) in self.control_shapes.iter().enumerate() {
@@ -431,6 +445,27 @@ mod tests {
         let mut big = Preset::default();
         big.output_gain = 100.0;
         assert_eq!(big.normalized().output_gain, 8.0);
+    }
+
+    #[test]
+    fn old_sampler_and_fx_params_load_with_defaults_and_are_cleaned() {
+        let s: SamplerParams =
+            serde_json::from_str(r#"{"sample_path":null,"start":0.25,"pitch_semitones":2.0}"#)
+                .unwrap();
+        assert_eq!((s.start, s.punch, s.balance), (0.25, 0.0, 0.0));
+        let f: FxParams = serde_json::from_str(r#"{"reverb_wet":0.3}"#).unwrap();
+        assert_eq!((f.reverb_wet, f.reverb_size), (0.3, 0.5));
+        let mut p = Preset::default();
+        p.fx.reverb_size = f32::NAN;
+        p.sampler.punch = 7.0;
+        p.sampler.balance = -3.0;
+        let n = p.clone().normalized();
+        assert_eq!(
+            (n.fx.reverb_size, n.sampler.punch, n.sampler.balance),
+            (0.5, 1.0, -1.0)
+        );
+        p.sampler.balance = f32::NAN;
+        assert_eq!(p.normalized().sampler.balance, 0.0);
     }
 
     #[test]

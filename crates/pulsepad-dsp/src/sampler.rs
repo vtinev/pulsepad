@@ -310,6 +310,8 @@ struct SVoice {
     pos: f64,
     gain: f32,
     age: u64,
+    /// `exp(-t / 15 ms)` since the voice started (drives punch).
+    punch_env: f32,
 }
 
 pub struct SampleBank {
@@ -319,6 +321,8 @@ pub struct SampleBank {
     counter: u64,
     fading: bool,
     fade_gain: f32,
+    /// Per-sample decay of `SVoice::punch_env`.
+    punch_decay: f32,
 }
 
 /// Sample start fraction made safe: NaN/inf become 0, then clamp to `0..=0.99`.
@@ -332,12 +336,13 @@ fn sanitize_start(start: f32) -> f32 {
 
 impl SampleBank {
     pub fn new(sample_rate: f32) -> Self {
+        let sr = if sample_rate.is_finite() && sample_rate > 1000.0 {
+            sample_rate
+        } else {
+            48_000.0
+        };
         Self {
-            sr: if sample_rate.is_finite() && sample_rate > 1000.0 {
-                sample_rate
-            } else {
-                48_000.0
-            },
+            sr,
             pads: std::array::from_fn(|_| SampleBuffer::empty()),
             voices: [SVoice {
                 active: false,
@@ -345,10 +350,12 @@ impl SampleBank {
                 pos: 0.0,
                 gain: 0.0,
                 age: 0,
+                punch_env: 0.0,
             }; SAMPLE_VOICES],
             counter: 0,
             fading: false,
             fade_gain: 1.0,
+            punch_decay: (-1.0 / (0.015 * sr)).exp(),
         }
     }
 
@@ -414,6 +421,7 @@ impl SampleBank {
             pos: (sanitize_start(start) as f64 * frames as f64).floor(),
             gain: vel,
             age: self.counter,
+            punch_env: 1.0,
         };
     }
 
@@ -424,6 +432,12 @@ impl SampleBank {
             0.0
         };
         let pitch = 2f64.powf(semis as f64 / 12.0);
+        let punch = if params.punch.is_finite() {
+            2.0 * params.punch.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let decay = self.punch_decay;
         let (mut l, mut r) = (0.0f32, 0.0f32);
         for v in self.voices.iter_mut().filter(|v| v.active) {
             let buf = &self.pads[v.pad];
@@ -445,8 +459,10 @@ impl SampleBank {
                 let m = d[i0] * (1.0 - f) + d[i1] * f;
                 (m, m)
             };
-            l += a * v.gain;
-            r += b * v.gain;
+            let g = v.gain * (1.0 + punch * v.punch_env);
+            v.punch_env *= decay;
+            l += a * g;
+            r += b * g;
             v.pos += buf.sample_rate as f64 / self.sr as f64 * pitch;
         }
         if self.fading {
@@ -459,7 +475,7 @@ impl SampleBank {
         }
         let fin = |x: f32| {
             if x.is_finite() {
-                x.clamp(-1.0, 1.0)
+                x.clamp(-4.0, 4.0)
             } else {
                 0.0
             }
@@ -507,6 +523,37 @@ mod tests {
             w.finalize().unwrap();
         }
         c.into_inner()
+    }
+
+    #[test]
+    fn punch_boosts_only_the_attack() {
+        let render = |punch: f32| -> Vec<f32> {
+            let mut b = SampleBank::new(48_000.0);
+            b.swap_pad(0, SampleBuffer::new(vec![0.3; 48_000], 48_000, 1, "flat"));
+            b.trigger(0, 1.0, 0.0);
+            let p = SamplerParams {
+                punch,
+                ..Default::default()
+            };
+            (0..24_000).map(|_| b.next_stereo(&p).0).collect()
+        };
+        let rms = |v: &[f32]| (v.iter().map(|x| x * x).sum::<f32>() / v.len() as f32).sqrt();
+        let (a, b) = (render(0.0), render(1.0));
+        let head = rms(&b[..480]) / rms(&a[..480]);
+        assert!(head >= 1.8, "first 10 ms: {head}x");
+        let tail = rms(&b[7_200..]) / rms(&a[7_200..]);
+        assert!((tail - 1.0).abs() < 0.01, "after 150 ms: {tail}x");
+        let nan = {
+            let mut b = SampleBank::new(48_000.0);
+            b.swap_pad(0, SampleBuffer::new(vec![0.3; 4_800], 48_000, 1, "flat"));
+            b.trigger(0, 1.0, 0.0);
+            let p = SamplerParams {
+                punch: f32::NAN,
+                ..Default::default()
+            };
+            b.next_stereo(&p).0
+        };
+        assert_eq!(nan, 0.3, "NaN punch acts as 0");
     }
 
     #[test]

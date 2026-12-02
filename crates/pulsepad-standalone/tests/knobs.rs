@@ -52,6 +52,10 @@ fn rows() -> Vec<Row> {
     sampler.pads[0].role = PadRole::Sampler;
     let mut delay = Preset::default();
     delay.fx.delay_wet = 0.5;
+    let mut reverb = Preset::default();
+    reverb.fx.reverb_wet = 0.5;
+    let mut both = Preset::default();
+    both.pads[0].role = PadRole::Both;
     let mut decay = Preset::default();
     decay.synth.sustain = 0.2;
     let row = |name, base: &Preset, change| Row {
@@ -82,6 +86,9 @@ fn rows() -> Vec<Row> {
         row("Delay time", &delay, ParamChange::DelayTime(1.0)),
         row("Delay wet", &delay, ParamChange::DelayWet(1.0)),
         row("Reverb wet", &synth, ParamChange::ReverbWet(0.8)),
+        row("Reverb size", &reverb, ParamChange::ReverbSize(1.0)),
+        row("Punch", &sampler, ParamChange::SamplerPunch(1.0)),
+        row("Balance", &both, ParamChange::SamplerBalance(1.0)),
     ]
 }
 

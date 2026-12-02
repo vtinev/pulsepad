@@ -195,10 +195,10 @@ impl ReverbChannel {
             allpass: [556, 441].map(|n| Allpass::new(len(n))),
         }
     }
-    fn tick(&mut self, x: f32) -> f32 {
+    fn tick(&mut self, x: f32, feedback: f32) -> f32 {
         let mut acc = 0.0;
         for c in self.combs.iter_mut() {
-            acc += c.tick(x, 0.84, 0.2);
+            acc += c.tick(x, feedback, 0.2);
         }
         for a in self.allpass.iter_mut() {
             acc = a.tick(acc);
@@ -224,6 +224,7 @@ struct Smoothed {
     delay_t: f32,
     delay_wet: f32,
     reverb_wet: f32,
+    reverb_size: f32,
 }
 
 pub struct MasterFx {
@@ -283,6 +284,7 @@ impl MasterFx {
         let fb = finite_or(fx.delay_feedback, 0.0).clamp(0.0, MAX_FEEDBACK);
         let dwet = finite_or(fx.delay_wet, 0.0).clamp(0.0, 1.0);
         let rwet = finite_or(fx.reverb_wet, 0.0).clamp(0.0, 1.0);
+        let rsize = finite_or(fx.reverb_size, 0.5).clamp(0.0, 1.0);
 
         if !self.primed {
             self.sm = Smoothed {
@@ -292,6 +294,7 @@ impl MasterFx {
                 delay_t: dtime,
                 delay_wet: dwet,
                 reverb_wet: rwet,
+                reverb_size: rsize,
             };
             self.primed = true;
         }
@@ -303,6 +306,7 @@ impl MasterFx {
         s.delay_t += a * 0.1 * (dtime - s.delay_t);
         s.delay_wet += a * (dwet - s.delay_wet);
         s.reverb_wet += a * (rwet - s.reverb_wet);
+        s.reverb_size += a * (rsize - s.reverb_size);
         let s = self.sm;
 
         let g = (PI * s.cutoff / self.sr).tan();
@@ -342,7 +346,8 @@ impl MasterFx {
 
         // Reverb.
         let rin = (y[0] + y[1]) * 0.015;
-        let rev = [self.reverb[0].tick(rin), self.reverb[1].tick(rin)];
+        let rfb = 0.70 + 0.28 * s.reverb_size;
+        let rev = [self.reverb[0].tick(rin, rfb), self.reverb[1].tick(rin, rfb)];
         y[0] += rev[0] * 3.0 * s.reverb_wet;
         y[1] += rev[1] * 3.0 * s.reverb_wet;
 
@@ -500,6 +505,7 @@ mod tests {
             delay_feedback: f32::NAN,
             delay_wet: f32::NAN,
             reverb_wet: f32::INFINITY,
+            reverb_size: f32::NAN,
         };
         for i in 0..5000 {
             let x = [f32::NAN, f32::INFINITY, 1.0, f32::NEG_INFINITY][i % 4];
@@ -536,9 +542,74 @@ mod tests {
                 delay_feedback: 5.0,
                 delay_wet: 1.0,
                 reverb_wet: 1.0,
+                reverb_size: [0.0, 1.0, 5.0, f32::NAN][i % 4],
             };
             let (l, r) = fx.process_stereo(n * 30.0, n * -30.0, &filter, &p);
             assert!(l.is_finite() && r.is_finite() && l.abs() <= 0.97 && r.abs() <= 0.97);
         }
+    }
+}
+#[cfg(test)]
+mod reverb_size_tests {
+    use super::*;
+
+    /// 2 s of output after a short click (delay off, reverb wet 0.8).
+    fn click(size: f32, secs: f32) -> Vec<(f32, f32)> {
+        let mut fx = MasterFx::new(48_000.0);
+        let f = FilterParams {
+            cutoff_hz: 20_000.0,
+            ..FilterParams::default()
+        };
+        let p = FxParams {
+            delay_wet: 0.0,
+            reverb_wet: 0.8,
+            reverb_size: size,
+            ..FxParams::default()
+        };
+        (0..(secs * 48_000.0) as usize)
+            .map(|i| {
+                let x = if i < 64 { 0.9 } else { 0.0 };
+                fx.process_stereo(x, -0.5 * x, &f, &p)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn size_half_matches_the_original_room() {
+        // Recorded from the fixed-feedback (0.84) reverb before reverb size existed.
+        let gold: [(usize, f32, f32); 8] = [
+            (100, 6.854985202e-8, -3.427492601e-8),
+            (1000, 0.0, 0.0),
+            (5000, 2.165369131e-2, 2.233289182e-3),
+            (12345, -3.974499647e-3, 7.607661188e-3),
+            (30000, -3.427176562e-4, 1.802096231e-4),
+            (47999, -2.282844616e-5, -2.899707215e-5),
+            (70000, -8.164922292e-6, 6.726596098e-7),
+            (95999, 1.834297763e-7, 7.884502651e-8),
+        ];
+        let out = click(0.5, 2.0);
+        for (i, l, r) in gold {
+            let tol = |g: f32| 1e-4f32.min(1e-3 * g.abs() + 1e-9);
+            assert!((out[i].0 - l).abs() <= tol(l), "L[{i}] {} vs {l}", out[i].0);
+            assert!((out[i].1 - r).abs() <= tol(r), "R[{i}] {} vs {r}", out[i].1);
+        }
+        assert_eq!(FxParams::default().reverb_size, 0.5);
+    }
+
+    #[test]
+    fn bigger_room_rings_longer_and_stays_finite() {
+        let tail = |size: f32| -> f32 {
+            click(size, 2.0)[48_000..96_000]
+                .iter()
+                .map(|(l, r)| l * l + r * r)
+                .sum()
+        };
+        let (a, b, c) = (tail(0.0), tail(0.5), tail(1.0));
+        assert!(a < b && b < c, "tail energy {a} {b} {c}");
+        let long = click(1.0, 30.0);
+        assert!(long.iter().all(|(l, r)| l.is_finite() && r.is_finite()));
+        assert!(long
+            .iter()
+            .all(|(l, r)| l.abs() <= 0.966 && r.abs() <= 0.966));
     }
 }

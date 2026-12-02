@@ -101,6 +101,7 @@ pub fn mod_target_index(t: ModTarget) -> Option<usize> {
         DelayTime => 11,
         Pan => 12,
         Stutter => 13,
+        ReverbSize => 14,
     })
 }
 
@@ -143,6 +144,7 @@ const SMOOTH_TAU_S: f32 = 0.005;
 /// | SamplerStart    | CC 20        |
 /// | SamplerPitch    | CC 21        |
 /// | Stutter         | CC 22        |
+/// | ReverbSize      | CC 23        |
 pub fn mod_target_cc(t: ModTarget) -> Option<u8> {
     use ModTarget::*;
     Some(match t {
@@ -160,10 +162,11 @@ pub fn mod_target_cc(t: ModTarget) -> Option<u8> {
         SamplerStart => 20,
         SamplerPitch => 21,
         Stutter => 22,
+        ReverbSize => 23,
     })
 }
 
-const MIDI_TARGETS: [ModTarget; 14] = [
+const MIDI_TARGETS: [ModTarget; 15] = [
     ModTarget::Pitch,
     ModTarget::Volume,
     ModTarget::FilterCutoff,
@@ -178,6 +181,7 @@ const MIDI_TARGETS: [ModTarget; 14] = [
     ModTarget::DelayTime,
     ModTarget::Pan,
     ModTarget::Stutter,
+    ModTarget::ReverbSize,
 ];
 
 /// CC 7 value at rest (General MIDI default channel volume).
@@ -784,7 +788,7 @@ mod tests {
                 assert!(seen.insert(cc), "duplicate CC {cc}");
             }
         }
-        assert_eq!(seen.len(), 13);
+        assert_eq!(seen.len(), 14);
     }
 
     #[test]
