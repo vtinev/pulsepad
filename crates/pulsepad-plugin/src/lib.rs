@@ -979,6 +979,7 @@ mod tests {
                 T::SamplerPitch => 11,
                 T::DelayTime => 12,
                 T::Pan => 13,
+                T::Stutter => 14,
             }
         }
         for (i, s) in params::MOD_SOURCES.iter().enumerate() {
@@ -988,6 +989,6 @@ mod tests {
             assert_eq!(tgt(*t), i);
         }
         assert_eq!(params::MOD_SOURCES.len(), 15);
-        assert_eq!(params::MOD_TARGETS.len(), 14);
+        assert_eq!(params::MOD_TARGETS.len(), 15);
     }
 }

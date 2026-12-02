@@ -5,6 +5,7 @@ pub mod performance;
 pub mod presets;
 pub mod router;
 pub mod scale;
+pub mod stutter;
 
 pub use engine::*;
 pub use fx::*;

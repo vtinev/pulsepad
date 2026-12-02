@@ -147,7 +147,7 @@ const SOURCES: [ModSource; 15] = [
     ModSource::Touch2X,
     ModSource::Touch2Y,
 ];
-const TARGETS: [ModTarget; 14] = [
+const TARGETS: [ModTarget; 15] = [
     ModTarget::None,
     ModTarget::Pitch,
     ModTarget::Volume,
@@ -162,6 +162,7 @@ const TARGETS: [ModTarget; 14] = [
     ModTarget::SamplerPitch,
     ModTarget::DelayTime,
     ModTarget::Pan,
+    ModTarget::Stutter,
 ];
 const CURVES: [(CurveKind, &str); 5] = [
     (CurveKind::Linear, "Linear"),

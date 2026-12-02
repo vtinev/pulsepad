@@ -100,6 +100,7 @@ pub fn mod_target_index(t: ModTarget) -> Option<usize> {
         SamplerPitch => 10,
         DelayTime => 11,
         Pan => 12,
+        Stutter => 13,
     })
 }
 
@@ -141,6 +142,7 @@ const SMOOTH_TAU_S: f32 = 0.005;
 /// | DelayTime       | CC 19        |
 /// | SamplerStart    | CC 20        |
 /// | SamplerPitch    | CC 21        |
+/// | Stutter         | CC 22        |
 pub fn mod_target_cc(t: ModTarget) -> Option<u8> {
     use ModTarget::*;
     Some(match t {
@@ -157,10 +159,11 @@ pub fn mod_target_cc(t: ModTarget) -> Option<u8> {
         DelayTime => 19,
         SamplerStart => 20,
         SamplerPitch => 21,
+        Stutter => 22,
     })
 }
 
-const MIDI_TARGETS: [ModTarget; 13] = [
+const MIDI_TARGETS: [ModTarget; 14] = [
     ModTarget::Pitch,
     ModTarget::Volume,
     ModTarget::FilterCutoff,
@@ -174,6 +177,7 @@ const MIDI_TARGETS: [ModTarget; 13] = [
     ModTarget::SamplerPitch,
     ModTarget::DelayTime,
     ModTarget::Pan,
+    ModTarget::Stutter,
 ];
 
 /// CC 7 value at rest (General MIDI default channel volume).
@@ -322,6 +326,11 @@ impl ControlRouter {
             Some(b) if !b.is_finite() => {}
             b => self.host_bpm = b,
         }
+    }
+
+    /// Tempo for tempo-synced effects: the host tempo, else `preset_bpm`.
+    pub fn tempo(&self, preset_bpm: f32) -> f32 {
+        self.host_bpm.unwrap_or(preset_bpm)
     }
 
     #[cfg(test)]
@@ -775,7 +784,7 @@ mod tests {
                 assert!(seen.insert(cc), "duplicate CC {cc}");
             }
         }
-        assert_eq!(seen.len(), 12);
+        assert_eq!(seen.len(), 13);
     }
 
     #[test]

@@ -129,7 +129,7 @@ pub const MOD_SOURCES: [ModSource; 15] = [
     ModSource::Touch2Y,
 ];
 
-pub const MOD_TARGETS: [ModTarget; 14] = [
+pub const MOD_TARGETS: [ModTarget; 15] = [
     ModTarget::None,
     ModTarget::Pitch,
     ModTarget::Volume,
@@ -144,6 +144,7 @@ pub const MOD_TARGETS: [ModTarget; 14] = [
     ModTarget::SamplerPitch,
     ModTarget::DelayTime,
     ModTarget::Pan,
+    ModTarget::Stutter,
 ];
 
 #[derive(Enum, Debug, Copy, Clone, PartialEq, Eq)]

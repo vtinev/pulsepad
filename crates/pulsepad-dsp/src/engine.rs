@@ -16,6 +16,7 @@ use crate::presets::factory_presets;
 use crate::router::{ControlRouter, MidiEvent, ARP_VELOCITY, PAD_BUTTONS};
 use crate::sampler::{generate_factory_kit, SampleBank, SampleBuffer};
 use crate::scale::{apply_curve, SmallNoteSet};
+use crate::stutter::Stutter;
 use crate::synth::PolySynth;
 use pulsepad_core::{
     ControllerSnapshot, FilterParams, FxParams, HapticMode, ModTarget, OutputCommand, PadRole,
@@ -94,6 +95,7 @@ pub struct AudioEngine {
     synth: PolySynth,
     sampler: SampleBank,
     fx: MasterFx,
+    stutter: Stutter,
     fft_tx: rtrb::Producer<f32>,
     cmd_rx: rtrb::Consumer<EngineCommand>,
     cmd_tx: Option<rtrb::Producer<EngineCommand>>,
@@ -153,6 +155,7 @@ impl AudioEngine {
             synth: PolySynth::new(sr),
             sampler,
             fx: MasterFx::new(sr),
+            stutter: Stutter::new(sr),
             fft_tx,
             cmd_rx,
             cmd_tx: Some(cmd_tx),
@@ -236,6 +239,7 @@ impl AudioEngine {
         self.clear_audition();
         self.synth.panic();
         self.sampler.silence();
+        self.stutter.reset();
         self.silence_voices_state();
         self.drone_enabled = false;
         self.flush_left = self.fade_total;
@@ -248,6 +252,7 @@ impl AudioEngine {
         self.router.block_held_pads(self.last_buttons);
         self.synth.panic();
         self.sampler.silence();
+        self.stutter.reset();
         self.synth.set_pitch_ratio(1.0);
         self.silence_voices_state();
         self.drone_enabled = true;
@@ -529,6 +534,14 @@ impl AudioEngine {
         };
         let pan = mv(ModTarget::Pan).clamp(-1.0, 1.0);
         let gain = pulsepad_core::sanitize_output_gain(p.output_gain);
+        let stutter_amount = mv(ModTarget::Stutter);
+        let bpm = self.router.tempo(p.arp.normalized().bpm);
+        let bpm = if bpm.is_finite() {
+            bpm.clamp(20.0, 999.0)
+        } else {
+            120.0
+        };
+        let stutter_loop_s = 60.0 / bpm / 4.0;
         self.synth.set_pitch_ratio(2f32.powf(mv(ModTarget::Pitch)));
 
         let (mut sum_sq, mut peak, mut lp_peak) = (0.0f32, 0.0f32, 0.0f32);
@@ -542,7 +555,10 @@ impl AudioEngine {
                 } else {
                     r *= 1.0 + pan;
                 }
-                let (mut ol, mut or) = self.fx.process_stereo(l * gain, r * gain, &filter_p, &fx_p);
+                let (l, r) = self
+                    .stutter
+                    .tick(l * gain, r * gain, stutter_amount, stutter_loop_s);
+                let (mut ol, mut or) = self.fx.process_stereo(l, r, &filter_p, &fx_p);
                 if muted {
                     let g = self.fade_left as f32 / self.fade_total as f32;
                     self.fade_left = self.fade_left.saturating_sub(1);
@@ -1529,6 +1545,42 @@ mod tests {
             // Reconnecting does not bring latched notes back.
             let tel = run_blocks(&mut e, &snap(), &mut o, 5, &mut t);
             assert_eq!(tel.pad_mask, 0, "case {case}");
+        }
+    }
+
+    #[test]
+    fn stutter_stops_on_panic_and_preset_change() {
+        let stutter_preset = || {
+            let mut p = Preset::default();
+            p.mod_slots[0] = pulsepad_core::ModSlot {
+                enabled: true,
+                source: pulsepad_core::ModSource::L2,
+                target: ModTarget::Stutter,
+                depth: 1.0,
+            };
+            p
+        };
+        for case in 0..2 {
+            let (mut e, _rx) = engine();
+            e.load_preset(stutter_preset());
+            let mut o = Out::new();
+            let mut t = [0i32; 128];
+            let mut held = snap();
+            held.set_button(ControlId::Cross, true);
+            held.l2 = 1.0;
+            run_blocks(&mut e, &held, &mut o, 10, &mut t);
+            assert!(e.stutter.active(), "L2 -> Stutter turns it on");
+            if case == 0 {
+                e.command_producer_for_test()
+                    .push(EngineCommand::Panic)
+                    .ok()
+                    .unwrap();
+            } else {
+                e.load_preset(stutter_preset());
+            }
+            // Well inside the 0.25 s minimum on-time: only the reset can stop it.
+            run_blocks(&mut e, &snap(), &mut o, 1, &mut t);
+            assert!(!e.stutter.active(), "case {case}");
         }
     }
 

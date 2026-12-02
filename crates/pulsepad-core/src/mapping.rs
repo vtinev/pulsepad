@@ -163,6 +163,7 @@ pub enum ModTarget {
     SamplerPitch,
     DelayTime,
     Pan,
+    Stutter,
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

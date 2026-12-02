@@ -196,7 +196,7 @@ pub fn factory_presets() -> Vec<Preset> {
             mod_slots: slots(&[
                 (Src::Touch1X, Tgt::Bitcrush, 0.8),
                 (Src::Touch1Y, Tgt::SamplerPitch, 0.6),
-                (Src::Shake, Tgt::DelayWet, 0.8),
+                (Src::Shake, Tgt::Stutter, 1.0),
                 (Src::Shake, Tgt::SamplerStart, 0.3),
                 (Src::R2, Tgt::Bitcrush, 0.9),
             ]),
