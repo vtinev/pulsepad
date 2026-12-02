@@ -1,6 +1,6 @@
 //! Pure UI -> engine translation: [`ParamChange`] applied to a [`Preset`].
-use pulsepad_core::{Preset, MOD_SLOT_COUNT, PAD_COUNT};
 use crate::state::ParamChange;
+use pulsepad_core::{Preset, MOD_SLOT_COUNT, PAD_COUNT};
 
 fn clamp(v: f32, lo: f32, hi: f32) -> f32 {
     if v.is_finite() {

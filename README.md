@@ -98,8 +98,13 @@ Plugin behaviour:
   hosts additionally get note expressions. No MIDI input; the controller is the input.
 * Synth / filter / sampler / FX knobs and the 16 modulation slots (enable, depth, source,
   target) are host-automatable parameters. Curves, trigger profiles, pad configuration and
-  pad sample *paths* are saved in the host project (`preset_state`); WAV data is re-read from
-  disk on load, not embedded.
+  pad samples are saved in the host project (`preset_state`). A pad WAV smaller than 2 MB is
+  embedded in the project (up to 2 MB of embedded WAV in total per plugin instance), so it
+  restores without the original file. Larger WAVs (or ones over the total) are stored as path
+  plus content hash; if the file moved or changed, the editor shows a "missing WAV" status and
+  that pad keeps the factory sample.
+* Output events: notes, CCs, pitch bend and channel pressure are produced today. The output
+  mapping also supports CLAP note expressions, but the router does not generate them yet.
 * Several instances share one controller. The instance whose editor you last clicked holds
   "output focus" and is the only one that drives the controller's lightbar / rumble / triggers.
 * The editor window defaults to 1120 x 700.
@@ -122,10 +127,15 @@ Plugin behaviour:
 * Per-control curve / deadzone / smoothing edits and the quantize-latch toggle in the UI are
   not backed by preset data yet and have no effect on sound.
 * Clicking a pad in the UI (audition) is not wired to the engine.
-* Pad samples are referenced by path in plugin state, so moving the WAV files breaks restore
-  (an error is shown, the factory kit stays loaded).
-* The plugin does not embed WAV data in project state.
+* Plugin parameter changes reach the engine through a worker thread that polls every ~4 ms, so
+  automation is applied with a few milliseconds of jitter and offline bounces with automation
+  are not sample-repeatable.
+* WAVs of 2 MB or more are not embedded in plugin state; moving them breaks restore (see above).
 
 ## License
 
 Dual-licensed under MIT OR Apache-2.0 (see `LICENSE-MIT` and `LICENSE-APACHE`).
+
+The plugin links `nice-plug` and `nice-plug-egui`, which are licensed under ISC
+(Copyright the nice-plug / NIH-plug authors). The ISC notice is kept in those crates'
+sources and must be preserved when redistributing plugin binaries.

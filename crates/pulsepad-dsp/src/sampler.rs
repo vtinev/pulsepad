@@ -65,6 +65,27 @@ pub fn load_wav_for_host(path: &Path, target_sr: u32) -> Result<SampleBuffer, Sa
             max_bytes: MAX_WAV_BYTES,
         });
     }
+    let data = std::fs::read(path).map_err(|e| SampleLoadError::Io(e.to_string()))?;
+    let name = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    load_wav_from_bytes(&data, target_sr, name)
+}
+
+/// Decode in-memory WAV bytes (same formats, 10 MB cap, validation and resampling as
+/// [`load_wav_for_host`]; used to restore WAVs embedded in plugin state). Not real-time safe.
+pub fn load_wav_from_bytes(
+    data: &[u8],
+    target_sr: u32,
+    name: impl Into<String>,
+) -> Result<SampleBuffer, SampleLoadError> {
+    if data.len() as u64 > MAX_WAV_BYTES {
+        return Err(SampleLoadError::TooLarge {
+            bytes: data.len() as u64,
+            max_bytes: MAX_WAV_BYTES,
+        });
+    }
     if target_sr == 0 {
         return Err(SampleLoadError::UnsupportedFormat(
             "target sample rate is 0".into(),
@@ -76,7 +97,7 @@ pub fn load_wav_for_host(path: &Path, target_sr: u32) -> Result<SampleBuffer, Sa
         }
         other => SampleLoadError::UnsupportedFormat(other.to_string()),
     };
-    let mut reader = hound::WavReader::open(path).map_err(bad)?;
+    let mut reader = hound::WavReader::new(std::io::Cursor::new(data)).map_err(bad)?;
     let spec = reader.spec();
     if spec.channels == 0 || spec.channels > 2 {
         return Err(SampleLoadError::UnsupportedFormat(format!(
@@ -120,10 +141,6 @@ pub fn load_wav_for_host(path: &Path, target_sr: u32) -> Result<SampleBuffer, Sa
     } else {
         resample_linear(&samples, ch, spec.sample_rate, target_sr)
     };
-    let name = path
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
     Ok(SampleBuffer::new(data, target_sr, spec.channels, name))
 }
 
@@ -464,6 +481,33 @@ mod tests {
         let buf = load_wav_for_host(&good, 48_000).expect("valid 44.1k wav");
         assert_eq!(buf.sample_rate, 48_000);
         assert!((buf.frames() as i32 - 4800).abs() <= 4);
+    }
+
+    #[test]
+    fn load_wav_from_bytes_decodes_resamples_and_validates() {
+        let f = tmp("bytes.wav");
+        write_test_wav(&f, 44_100, 4410, 2);
+        let bytes = std::fs::read(&f).unwrap();
+        let b = load_wav_from_bytes(&bytes, 48_000, "mem").expect("decodes");
+        assert_eq!((b.sample_rate, b.channels, b.name.as_str()), (48_000, 2, "mem"));
+        assert!((b.frames() as i32 - 4800).abs() <= 4);
+        // same result as the file path
+        let via_file = load_wav_for_host(&f, 48_000).unwrap();
+        assert_eq!(via_file.data.len(), b.data.len());
+        // corrupt / truncated / empty never panic
+        assert!(matches!(
+            load_wav_from_bytes(b"garbage", 48_000, "x"),
+            Err(SampleLoadError::UnsupportedFormat(_))
+        ));
+        let _ = load_wav_from_bytes(&bytes[..bytes.len() / 2], 48_000, "x"); // must not panic
+        assert!(load_wav_from_bytes(&[], 48_000, "x").is_err());
+        // size cap applies to byte input too
+        let big = vec![0u8; MAX_WAV_BYTES as usize + 1];
+        assert!(matches!(
+            load_wav_from_bytes(&big, 48_000, "x"),
+            Err(SampleLoadError::TooLarge { .. })
+        ));
+        assert!(load_wav_from_bytes(&bytes, 0, "x").is_err());
     }
 
     #[test]

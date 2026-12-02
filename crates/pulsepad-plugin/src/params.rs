@@ -9,6 +9,7 @@ use nice_plug::params::InternalParamMut;
 use nice_plug::prelude::*;
 use pulsepad_core::{
     FilterMode, HapticMode, ModSlot, ModSource, ModTarget, Preset, ScaleKind, MOD_SLOT_COUNT,
+    PAD_COUNT,
 };
 use pulsepad_dsp::factory_presets;
 use pulsepad_ui::ParamChange;
@@ -22,16 +23,86 @@ pub struct PersistedState {
     /// Full preset: pad curves/notes/roles, L2/R2 trigger profiles, ... Param-backed fields in
     /// here are kept current by [`PulsePadParams::sync_into`] so the blob is self-contained.
     pub preset: Preset,
-    /// WAV files assigned to pads, re-decoded (off the audio thread) on load. Only the *path* is
-    /// stored: embedding sample data would bloat host projects, a missing file is just reported.
-    pub pad_paths: Vec<(usize, String)>,
+    /// WAVs assigned to pads (see [`PadSample`]); restored off the audio thread on load.
+    pub pad_samples: Vec<PadSample>,
+}
+
+/// Source files below this size are embedded in the saved state ("< 2 MB" in the spec).
+pub const MAX_EMBED_FILE_BYTES: usize = 2 * 1024 * 1024;
+/// Total embedded WAV bytes per plugin instance (bounds the host project size).
+pub const MAX_EMBED_TOTAL_BYTES: usize = 2 * 1024 * 1024;
+
+/// One pad sample as saved in the host project. Small files travel inside the project
+/// (`embedded`, base64 of the original file bytes) so it restores without the file; larger ones
+/// (or ones over the per-instance cap) are referenced by `path` + content `hash` and reported as
+/// "missing WAV" if the file moved or changed.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PadSample {
+    pub pad: usize,
+    pub path: String,
+    /// FNV-1a 64 of the source file bytes (0 = unknown).
+    pub hash: u64,
+    pub embedded: Option<String>,
+}
+
+impl PadSample {
+    /// Decoded size of the embedded blob (upper bound, no decoding).
+    fn embedded_bytes(&self) -> usize {
+        self.embedded.as_ref().map_or(0, |e| e.len() / 4 * 3)
+    }
+}
+
+pub fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for b in bytes {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+impl PersistedState {
+    /// Insert/replace the sample of `pad`, embedding `bytes` only if the file is under
+    /// [`MAX_EMBED_FILE_BYTES`] and the instance stays within [`MAX_EMBED_TOTAL_BYTES`].
+    pub fn upsert_sample(&mut self, pad: usize, path: String, bytes: &[u8]) {
+        use base64::Engine;
+        self.pad_samples.retain(|s| s.pad != pad);
+        let others: usize = self.pad_samples.iter().map(|s| s.embedded_bytes()).sum();
+        let embed =
+            bytes.len() < MAX_EMBED_FILE_BYTES && others + bytes.len() <= MAX_EMBED_TOTAL_BYTES;
+        self.pad_samples.push(PadSample {
+            pad,
+            path,
+            hash: fnv1a(bytes),
+            embedded: embed.then(|| base64::engine::general_purpose::STANDARD.encode(bytes)),
+        });
+    }
+
+    /// Samples safe to restore from an untrusted blob: pad in range, last entry per pad wins,
+    /// at most `PAD_COUNT` entries, oversized embedded blobs dropped (path fallback stays).
+    pub fn sanitized_samples(&self) -> Vec<PadSample> {
+        let mut out: Vec<PadSample> = Vec::new();
+        for s in self.pad_samples.iter().rev() {
+            if s.pad >= PAD_COUNT || out.iter().any(|o| o.pad == s.pad) {
+                continue;
+            }
+            let mut s = s.clone();
+            if s.embedded_bytes() > MAX_EMBED_FILE_BYTES + 3 {
+                s.embedded = None;
+            }
+            out.push(s);
+        }
+        out.sort_by_key(|s| s.pad);
+        out
+    }
 }
 
 impl Default for PersistedState {
     fn default() -> Self {
         Self {
             preset: default_preset(),
-            pad_paths: Vec::new(),
+            pad_samples: Vec::new(),
         }
     }
 }
@@ -365,7 +436,7 @@ impl PulsePadParams {
             editor_state: nice_plug_egui::EguiState::from_size(1120, 700),
             preset_state: Arc::new(Mutex::new(PersistedState {
                 preset: p.clone(),
-                pad_paths: Vec::new(),
+                pad_samples: Vec::new(),
             })),
             scale: EnumParam::new("Scale", p.scale.into()),
             root_note: IntParam::new(
@@ -455,7 +526,7 @@ impl PulsePadParams {
     pub fn effective_preset(&self) -> Preset {
         let mut p = self.lock_state().preset.clone();
         self.apply_to(&mut p);
-        p
+        p.normalized()
     }
 
     pub fn lock_state(&self) -> std::sync::MutexGuard<'_, PersistedState> {

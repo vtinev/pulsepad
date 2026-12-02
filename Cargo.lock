@@ -3266,8 +3266,10 @@ dependencies = [
 name = "pulsepad-plugin"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "dirs",
  "egui",
+ "hound",
  "nice-plug",
  "nice-plug-egui",
  "pulsepad-controller",

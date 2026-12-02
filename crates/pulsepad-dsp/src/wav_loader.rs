@@ -3,8 +3,8 @@
 //! Every request is stamped with (audio epoch, per-pad sequence). A result is only delivered if
 //! it is still the newest request for its pad *and* no audio restart happened since (the buffer
 //! would have been resampled for the old engine).
-use pulsepad_core::PAD_COUNT;
 use crate::{load_wav_for_host, SampleBuffer};
+use pulsepad_core::PAD_COUNT;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 
