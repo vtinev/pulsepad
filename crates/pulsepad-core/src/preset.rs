@@ -217,6 +217,27 @@ pub struct Preset {
     /// Synth pads toggle: press once to hold, press again to release.
     pub latch: bool,
     pub arp: ArpParams,
+    /// Dropped WAVs kept with this preset, by content hash (standalone sample library).
+    pub pad_samples: Vec<PadSampleRef>,
+}
+
+/// A pad's sample in the user's sample library: `<library>/<sha256>.wav`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PadSampleRef {
+    pub pad: u8,
+    /// Display name (the dropped file's name without extension).
+    pub name: String,
+    /// Lowercase hex SHA-256 of the file.
+    pub sha256: String,
+}
+
+/// Longest sample display name kept in a preset.
+pub const MAX_SAMPLE_NAME: usize = 64;
+
+/// `s` is 64 hex digits (any case).
+pub fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -340,6 +361,22 @@ impl Preset {
         shapes.truncate(MAX_CONTROL_SHAPES);
         self.control_shapes = shapes;
         self.arp = self.arp.normalized();
+        // Keep the last valid entry per pad, sorted by pad.
+        let mut samples: Vec<PadSampleRef> = Vec::new();
+        for r in self.pad_samples.iter().rev() {
+            if (r.pad as usize) < PAD_COUNT
+                && is_sha256_hex(&r.sha256)
+                && !samples.iter().any(|k| k.pad == r.pad)
+            {
+                samples.push(PadSampleRef {
+                    pad: r.pad,
+                    name: r.name.chars().take(MAX_SAMPLE_NAME).collect(),
+                    sha256: r.sha256.to_ascii_lowercase(),
+                });
+            }
+        }
+        samples.sort_by_key(|r| r.pad);
+        self.pad_samples = samples;
         self
     }
 
@@ -378,6 +415,7 @@ impl Default for Preset {
             lightbar_rgb: default_lightbar(),
             lightbar_breathe: false,
             output_gain: 1.0,
+            pad_samples: Vec::new(),
             control_shapes: Vec::new(),
             latch: false,
             arp: ArpParams::default(),
@@ -466,6 +504,37 @@ mod tests {
         );
         p.sampler.balance = f32::NAN;
         assert_eq!(p.normalized().sampler.balance, 0.0);
+    }
+
+    #[test]
+    fn normalized_cleans_pad_samples() {
+        let h = |c: char| c.to_string().repeat(64);
+        let r = |pad: u8, name: &str, sha: String| PadSampleRef {
+            pad,
+            name: name.into(),
+            sha256: sha,
+        };
+        let mut p = Preset::default();
+        p.pad_samples = vec![
+            r(3, "old", h('a')),
+            r(8, "too high", h('b')),
+            r(1, "bad hash", "xyz".into()),
+            r(1, "non hex", h('g')),
+            r(3, &"n".repeat(100), h('C')),
+            r(0, "kick", h('d')),
+        ];
+        let n = p.normalized().pad_samples;
+        assert_eq!(n.len(), 2);
+        assert_eq!((n[0].pad, n[0].name.as_str()), (0, "kick"));
+        assert_eq!(n[1].pad, 3, "the last entry for pad 3 wins");
+        assert_eq!(n[1].name.chars().count(), MAX_SAMPLE_NAME);
+        assert_eq!(n[1].sha256, h('c'), "hash is lowercased");
+        // Older presets without the field load with no samples.
+        let json = serde_json::to_value(Preset::default()).unwrap();
+        let mut obj = json.as_object().unwrap().clone();
+        obj.remove("pad_samples");
+        let old: Preset = serde_json::from_value(obj.into()).unwrap();
+        assert!(old.pad_samples.is_empty());
     }
 
     #[test]

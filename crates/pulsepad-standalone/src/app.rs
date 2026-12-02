@@ -7,22 +7,68 @@ use crate::audio_host::{
 };
 use crate::bridge::apply_param;
 use crate::midi_host::{select_midi_port, MidiBackend, NO_MIDI_LABEL};
+use crate::sample_library::SampleLibrary;
 use crate::settings::{AppSettings, MIDI_OFF};
 use crate::wav_loader::WavLoader;
 use crate::worker::{MidiStatus, WorkerHandle};
 use pulsepad_controller::{ControllerHub, HubClient};
-use pulsepad_core::{Preset, PAD_COUNT};
-use pulsepad_dsp::{factory_presets, EngineCommand, EngineTelemetry, PresetStore};
+use pulsepad_core::{PadSampleRef, Preset, PAD_COUNT};
+use pulsepad_dsp::{
+    factory_presets, generate_factory_kit, EngineCommand, EngineTelemetry, PresetStore,
+};
 use pulsepad_ui::{AudioSettingsChange, ControllerEntry, UiAction, UiViewState};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 
 const UI_FFT_RING: usize = 32_768;
 
 fn missing(name: &str) -> String {
     format!("saved device \"{name}\" not found, using default")
+}
+
+/// A user sample on a pad: the file it is decoded from and, once saved, its library hash.
+#[derive(Clone, Debug, PartialEq)]
+struct PadSample {
+    path: PathBuf,
+    name: String,
+    sha256: Option<String>,
+}
+
+/// A finished background save (see [`HostApp::save_preset`]).
+struct SaveDone {
+    preset: Preset,
+    /// `preset_gen` when Save was pressed.
+    gen: u64,
+    result: Result<PathBuf, String>,
+}
+
+/// Off the UI thread: import the pads' samples, then write the preset (never if an import
+/// failed).
+fn save_job(
+    p: &mut Preset,
+    pads: &[(usize, PadSample)],
+    library: &SampleLibrary,
+    dir: &std::path::Path,
+) -> Result<PathBuf, String> {
+    let mut refs = Vec::with_capacity(pads.len());
+    for (pad, s) in pads {
+        let sha256 = match &s.sha256 {
+            Some(h) => h.clone(),
+            None => library
+                .import(&s.path)
+                .map_err(|e| format!("sample on pad {}: {e}", pad + 1))?,
+        };
+        refs.push(PadSampleRef {
+            pad: *pad as u8,
+            name: s.name.clone(),
+            sha256,
+        });
+    }
+    p.pad_samples = refs;
+    PresetStore::save_preset(p, dir).map_err(|e| e.to_string())
 }
 
 /// `<data_dir>/pulsepad/presets`.
@@ -51,7 +97,18 @@ pub struct HostApp {
     preset_dirty: bool,
     preset_dir: PathBuf,
     loader: WavLoader,
-    pad_paths: Vec<(usize, PathBuf)>,
+    library: SampleLibrary,
+    /// Newest load asked for per pad (`None`: the factory sound); becomes `pads[i]` on arrival.
+    requested: Vec<Option<PadSample>>,
+    /// What each pad of the running engine plays (`None`: the factory sound).
+    pads: Vec<Option<PadSample>>,
+    save_tx: Sender<SaveDone>,
+    save_rx: Receiver<SaveDone>,
+    /// Bumped on every preset selection: a save that finishes later only adds to the list.
+    preset_gen: u64,
+    /// Every sample sent to the engine (pad, source file; empty for the factory sound).
+    #[cfg(test)]
+    swaps: Vec<(usize, PathBuf)>,
     audio_devices: Vec<String>,
     midi_ports: Vec<String>,
     current_midi: Option<String>,
@@ -88,6 +145,7 @@ impl HostApp {
         midi: Box<dyn MidiBackend>,
         preset_dir: PathBuf,
         settings_path: PathBuf,
+        library: SampleLibrary,
     ) -> (Self, Consumer<f32>) {
         let (fft_out, fft_rx) = RingBuffer::<f32>::new(UI_FFT_RING);
         let midi_status = MidiStatus::default();
@@ -117,6 +175,7 @@ impl HostApp {
             ..AudioConfig::default()
         };
         let ui_client = hub.subscribe();
+        let (save_tx, save_rx) = mpsc::channel();
         let mut app = Self {
             hub,
             ui_client,
@@ -135,7 +194,14 @@ impl HostApp {
             preset_dirty: false,
             preset_dir,
             loader: WavLoader::default(),
-            pad_paths: Vec::new(),
+            library,
+            requested: vec![None; PAD_COUNT],
+            pads: vec![None; PAD_COUNT],
+            save_tx,
+            save_rx,
+            preset_gen: 0,
+            #[cfg(test)]
+            swaps: Vec::new(),
             audio_devices: Vec::new(),
             midi_ports: Vec::new(),
             current_midi: None,
@@ -152,6 +218,7 @@ impl HostApp {
         if let Err(e) = app.open_audio() {
             notes.push(format!("audio: {e}"));
         }
+        notes.extend(app.load_preset_samples());
         app.claim_focus();
         app.refresh_devices();
         // MIDI: "none" is off; a saved port that is gone falls back to the automatic choice
@@ -189,8 +256,69 @@ impl HostApp {
     pub fn view(&self) -> &UiViewState {
         &self.view
     }
-    pub fn loaded_pads(&self) -> &[(usize, PathBuf)] {
-        &self.pad_paths
+    /// Pads playing a user sample, and the file it was decoded from.
+    pub fn loaded_pads(&self) -> Vec<(usize, PathBuf)> {
+        self.pads
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| Some((i, s.as_ref()?.path.clone())))
+            .collect()
+    }
+
+    /// Ask for `s` on `pad` (`None`: the factory sound), decoded off-thread.
+    fn request_pad(&mut self, pad: usize, s: Option<PadSample>) {
+        match &s {
+            Some(s) => self.loader.request(pad, s.path.clone(), self.sample_rate),
+            None => {
+                let sr = self.sample_rate;
+                self.loader.request_with(pad, PathBuf::new(), move || {
+                    generate_factory_kit(sr)
+                        .into_iter()
+                        .nth(pad)
+                        .ok_or_else(|| "no factory sample".to_string())
+                });
+            }
+        }
+        self.requested[pad] = s;
+    }
+
+    /// Put the current preset's saved samples on the pads (factory sound elsewhere). Loads still
+    /// in flight from before are cancelled. Returns a note per sample whose file is gone.
+    fn load_preset_samples(&mut self) -> Vec<String> {
+        let mut notes = Vec::new();
+        for pad in 0..PAD_COUNT {
+            self.loader.cancel(pad);
+            let saved = self
+                .preset
+                .pad_samples
+                .iter()
+                .find(|r| r.pad as usize == pad)
+                .cloned();
+            let want =
+                saved.and_then(
+                    |r| match self.library.path(&r.sha256).filter(|p| p.is_file()) {
+                        Some(path) => Some(PadSample {
+                            path,
+                            name: r.name,
+                            sha256: Some(r.sha256),
+                        }),
+                        None => {
+                            notes.push(format!(
+                                "missing sample {} on pad {}: drop the WAV again",
+                                r.name,
+                                pad + 1
+                            ));
+                            None
+                        }
+                    },
+                );
+            if want.is_some() && want == self.pads[pad] {
+                self.requested[pad] = want; // already playing
+            } else if want.is_some() || self.pads[pad].is_some() || self.requested[pad].is_some() {
+                self.request_pad(pad, want);
+            }
+        }
+        notes
     }
     pub fn audio(&self) -> &AudioHost {
         &self.audio
@@ -234,11 +362,14 @@ impl HostApp {
                 self.telemetry_rx = Some(h.telemetry_rx);
                 self.meters = Some(h.meters);
                 self.worker.attach(h.feed);
-                // Samples loaded earlier belong to the old engine: drop in-flight loads and
-                // reload at the new rate.
+                // The new engine starts with the factory kit: drop in-flight loads and reload
+                // every user sample at the new rate.
                 self.loader.invalidate_all();
-                for (pad, path) in self.pad_paths.clone() {
-                    self.loader.request(pad, path, self.sample_rate);
+                self.pads = vec![None; PAD_COUNT];
+                for pad in 0..PAD_COUNT {
+                    if let Some(s) = self.requested[pad].clone() {
+                        self.request_pad(pad, Some(s));
+                    }
                 }
             }
             None => {
@@ -314,8 +445,13 @@ impl HostApp {
                     self.preset = p.clone();
                     self.preset_index = i;
                     self.queue_preset();
+                    self.preset_gen += 1;
                     self.settings.preset_name = Some(self.preset.name.clone());
                     self.save_settings();
+                    let notes = self.load_preset_samples();
+                    if !notes.is_empty() {
+                        self.status = notes.join("; ");
+                    }
                 }
             }
             UiAction::SavePreset(name) => self.save_preset(name),
@@ -329,7 +465,16 @@ impl HostApp {
             UiAction::RecenterImu => self.ui_client.recenter_imu(),
             UiAction::DropWav { pad, path } => {
                 if pad < PAD_COUNT {
-                    self.loader.request(pad, path, self.sample_rate);
+                    let name = path
+                        .file_stem()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let s = PadSample {
+                        path,
+                        name,
+                        sha256: None,
+                    };
+                    self.request_pad(pad, Some(s));
                 }
             }
             UiAction::UpdateParam(change) => {
@@ -354,27 +499,57 @@ impl HostApp {
         if name.is_empty() {
             return;
         }
+        // The preset as it is now; samples are copied into the library on a worker thread
+        // and the preset is written only once every copy succeeded.
         let mut p = self.preset.clone();
-        p.name = name.clone();
-        match PresetStore::save_preset(&p, &self.preset_dir) {
-            Ok(path) => {
-                self.status = format!("saved {}", path.display());
-                self.preset.name = name.clone();
-                let idx = match self.presets.iter().position(|x| x.name == name) {
-                    Some(i) => {
-                        self.presets[i] = p;
-                        i
-                    }
-                    None => {
-                        self.presets.push(p);
-                        self.presets.len() - 1
-                    }
-                };
-                self.preset_index = idx;
-                self.settings.preset_name = Some(name);
-                self.save_settings();
+        p.name = name;
+        let pads: Vec<(usize, PadSample)> = self
+            .pads
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| Some((i, s.clone()?)))
+            .collect();
+        let (library, dir) = (self.library.clone(), self.preset_dir.clone());
+        let (tx, gen) = (self.save_tx.clone(), self.preset_gen);
+        self.status = format!("saving {}", p.name);
+        std::thread::spawn(move || {
+            let result = save_job(&mut p, &pads, &library, &dir);
+            let _ = tx.send(SaveDone {
+                preset: p,
+                gen,
+                result,
+            });
+        });
+    }
+
+    fn finish_save(&mut self, done: SaveDone) {
+        let path = match done.result {
+            Ok(path) => path,
+            Err(e) => {
+                self.status = format!("save failed: {e}");
+                return;
             }
-            Err(e) => self.status = format!("save failed: {e}"),
+        };
+        self.status = format!("saved {}", path.display());
+        let p = done.preset;
+        let name = p.name.clone();
+        let idx = match self.presets.iter().position(|x| x.name == name) {
+            Some(i) => {
+                self.presets[i] = p.clone();
+                i
+            }
+            None => {
+                self.presets.push(p.clone());
+                self.presets.len() - 1
+            }
+        };
+        // Still on the preset that was saved: it now is that saved preset.
+        if done.gen == self.preset_gen {
+            self.preset.name = name.clone();
+            self.preset.pad_samples = p.pad_samples;
+            self.preset_index = idx;
+            self.settings.preset_name = Some(name);
+            self.save_settings();
         }
     }
 
@@ -433,14 +608,37 @@ impl HostApp {
             }
             self.last_midi_err = midi_err;
         }
+        while let Ok(done) = self.save_rx.try_recv() {
+            self.finish_save(done);
+        }
         for done in self.loader.poll() {
+            let pad = done.pad;
             match done.result {
                 Ok(buf) => {
-                    self.pad_paths.retain(|(p, _)| *p != done.pad);
-                    self.pad_paths.push((done.pad, done.path));
-                    self.queue(EngineCommand::SwapPad { pad: done.pad, buf });
+                    // Only the newest request for the pad may reach the engine.
+                    let fits = match &self.requested[pad] {
+                        Some(s) => s.path == done.path,
+                        None => done.path.as_os_str().is_empty(),
+                    };
+                    if fits {
+                        self.pads[pad] = self.requested[pad].clone();
+                        #[cfg(test)]
+                        self.swaps.push((pad, done.path));
+                        self.queue(EngineCommand::SwapPad { pad, buf });
+                    }
                 }
-                Err(e) => self.status = format!("wav: {e}"),
+                Err(e) => {
+                    self.status = format!("wav: {e}");
+                    // A broken library file: the factory sound, not the last preset's sample.
+                    if self.requested[pad]
+                        .as_ref()
+                        .is_some_and(|s| s.sha256.is_some())
+                    {
+                        self.request_pad(pad, None);
+                    } else {
+                        self.requested[pad] = self.pads[pad].clone();
+                    }
+                }
             }
         }
         if self.preset_dirty {
@@ -493,9 +691,10 @@ impl HostApp {
             .collect();
         v.selected_controller = self.selected_controller.clone();
         v.pad_sample_names = self
-            .pad_paths
+            .pads
             .iter()
-            .filter_map(|(p, path)| Some((*p, path.file_stem()?.to_string_lossy().into_owned())))
+            .enumerate()
+            .filter_map(|(i, s)| Some((i, s.as_ref()?.name.clone())))
             .collect();
         v.focus_claimed = self.ui_client.has_focus();
         v.permission_hint = self.ui_client.permission_hint();
@@ -525,6 +724,7 @@ mod tests {
     use crate::midi_host::{MidiSink, SinkFactory};
     use crate::settings::MIDI_OFF;
     use pulsepad_controller::hub::MockDriver;
+    use pulsepad_core::PadSampleRef;
     use pulsepad_core::{ControlId, ControllerSnapshot};
     use pulsepad_ui::ParamChange;
     use std::sync::Mutex;
@@ -607,6 +807,7 @@ mod tests {
             Box::new(midi),
             dir.join("presets"),
             dir.join("settings.ron"),
+            SampleLibrary::new(dir.join("samples")),
         );
         Rig {
             app,
@@ -716,6 +917,7 @@ mod tests {
         assert_eq!(r.app.pending.len(), 0, "pending commands were delivered");
         render_blocks(&r, 2);
         r.app.handle_action(UiAction::SavePreset("My Lead".into()));
+        wait_for("preset saved", || r.app.tick().status.starts_with("saved"));
         assert!(r.dir.join("presets").join("My_Lead.ron").exists());
         let v = r.app.tick().clone();
         assert_eq!(v.preset_names.last().unwrap(), "My Lead");
@@ -732,20 +934,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        std::fs::create_dir_all(&r.dir).unwrap();
-        let path = r.dir.join("kick.wav");
-        let spec = hound::WavSpec {
-            channels: 1,
-            sample_rate: 44_100,
-            bits_per_sample: 16,
-            sample_format: hound::SampleFormat::Int,
-        };
-        let mut w = hound::WavWriter::create(&path, spec).unwrap();
-        for i in 0..4410 {
-            w.write_sample(((i as f32 * 0.05).sin() * 12_000.0) as i16)
-                .unwrap();
-        }
-        w.finalize().unwrap();
+        let path = write_wav(&r.dir, "kick", 0.05);
         r.app.handle_action(UiAction::DropWav {
             pad: 2,
             path: path.clone(),
@@ -758,7 +947,7 @@ mod tests {
             r.app.tick();
             !r.app.loaded_pads().is_empty()
         });
-        assert_eq!(r.app.loaded_pads(), &[(2, path)]);
+        assert_eq!(r.app.loaded_pads(), vec![(2, path)]);
         render_blocks(&r, 2); // engine drains the SwapPad and reclaims the old buffer
         r.app.handle_action(UiAction::DropWav {
             pad: 1,
@@ -934,6 +1123,210 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A short mono 44.1 kHz sine WAV at `<dir>/<name>.wav`.
+    fn write_wav(dir: &std::path::Path, name: &str, step: f32) -> PathBuf {
+        std::fs::create_dir_all(dir).unwrap();
+        let path = dir.join(format!("{name}.wav"));
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 44_100,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut w = hound::WavWriter::create(&path, spec).unwrap();
+        for i in 0..4410 {
+            w.write_sample(((i as f32 * step).sin() * 12_000.0) as i16)
+                .unwrap();
+        }
+        w.finalize().unwrap();
+        path
+    }
+
+    fn has_samples(r: &mut Rig) -> bool {
+        r.app.tick();
+        !r.app.loaded_pads().is_empty()
+    }
+
+    fn names(r: &mut Rig) -> Vec<(usize, String)> {
+        r.app.tick().pad_sample_names.clone()
+    }
+
+    fn fresh(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("pulsepad-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    #[test]
+    fn dropped_samples_survive_save_restart_and_deleting_the_original() {
+        let dir = fresh("keep");
+        let src = dir.join("dropped");
+        let kick = write_wav(&src, "kick", 0.05);
+        let bytes = std::fs::read(&kick).unwrap();
+        let mut r = rig_with(dir.clone(), ControllerSnapshot::default(), &["Fake A"]);
+        r.app.handle_action(UiAction::DropWav {
+            pad: 2,
+            path: kick.clone(),
+        });
+        wait_for("dropped wav loaded", || has_samples(&mut r));
+        r.app
+            .handle_action(UiAction::SavePreset("With Kick".into()));
+        wait_for("saved", || r.app.tick().status.starts_with("saved"));
+        let saved = r.app.tick().preset.pad_samples.clone();
+        assert_eq!(saved.len(), 1);
+        assert_eq!((saved[0].pad, saved[0].name.as_str()), (2, "kick"));
+        drop(r);
+        std::fs::remove_dir_all(&src).unwrap();
+
+        // Restart: the remembered preset comes back with its sample from the library.
+        let mut r = rig_with(dir.clone(), ControllerSnapshot::default(), &["Fake A"]);
+        assert_eq!(r.app.tick().preset.name, "With Kick");
+        wait_for("library sample loaded", || has_samples(&mut r));
+        let (pad, path) = r.app.loaded_pads()[0].clone();
+        assert_eq!(pad, 2);
+        assert!(path.starts_with(dir.join("samples")));
+        assert_eq!(std::fs::read(&path).unwrap(), bytes, "same sample");
+        assert_eq!(names(&mut r), vec![(2, "kick".to_string())]);
+
+        // A preset without samples restores the factory kit ...
+        r.app.handle_action(UiAction::SelectPreset(0));
+        wait_for("factory kit back", || {
+            r.app.tick();
+            r.app.loaded_pads().is_empty()
+        });
+        assert!(names(&mut r).is_empty());
+        // ... and selecting the saved preset again brings the sample back.
+        let idx = r
+            .app
+            .tick()
+            .preset_names
+            .iter()
+            .position(|n| n == "With Kick");
+        r.app.handle_action(UiAction::SelectPreset(idx.unwrap()));
+        wait_for("sample back", || has_samples(&mut r));
+
+        // Audio restart: the new engine gets the sample again.
+        r.app
+            .handle_action(UiAction::OpenAudioSettings(AudioSettingsChange {
+                buffer_size: Some(256),
+                ..Default::default()
+            }));
+        assert!(
+            r.app.loaded_pads().is_empty(),
+            "new engine starts on factory"
+        );
+        wait_for("reloaded after restart", || {
+            r.app.tick();
+            r.app.loaded_pads() == vec![(2, path.clone())]
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_slow_load_from_before_a_preset_change_cannot_land() {
+        let dir = fresh("slow");
+        let wav = write_wav(&dir.join("in"), "snare", 0.09);
+        let mut r = rig_with(dir.clone(), ControllerSnapshot::default(), &["Fake A"]);
+        // Dropped and never saved, then a preset change before the decode is collected.
+        r.app.handle_action(UiAction::DropWav { pad: 4, path: wav });
+        r.app.handle_action(UiAction::SelectPreset(1));
+        std::thread::sleep(Duration::from_millis(200));
+        for _ in 0..5 {
+            r.app.tick();
+        }
+        assert!(r.app.loaded_pads().is_empty());
+        assert!(names(&mut r).is_empty());
+
+        // The selected preset's sample already plays on that pad (no new load is needed):
+        // a drop still decoding must not land on top of it either.
+        let kick = write_wav(&dir.join("in"), "kick", 0.05);
+        r.app
+            .handle_action(UiAction::DropWav { pad: 4, path: kick });
+        wait_for("kick", || has_samples(&mut r));
+        r.app.handle_action(UiAction::SavePreset("K".into()));
+        wait_for("saved", || r.app.tick().status.starts_with("saved"));
+        let k = r.app.tick().preset_index;
+        r.app.handle_action(UiAction::SelectPreset(k));
+        wait_for("kick from the library", || {
+            r.app.tick();
+            r.app.loaded_pads()[0].1.starts_with(dir.join("samples"))
+        });
+        let playing = r.app.loaded_pads();
+        let snare = write_wav(&dir.join("in"), "snare2", 0.11);
+        r.app.handle_action(UiAction::DropWav {
+            pad: 4,
+            path: snare.clone(),
+        });
+        r.app.handle_action(UiAction::SelectPreset(k));
+        std::thread::sleep(Duration::from_millis(200));
+        for _ in 0..5 {
+            r.app.tick();
+        }
+        assert_eq!(r.app.loaded_pads(), playing);
+        assert_eq!(names(&mut r), vec![(4, "kick".to_string())]);
+        assert!(
+            !r.app.swaps.iter().any(|(_, p)| *p == snare),
+            "the snare never reached the engine"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_missing_library_file_names_the_pad_and_uses_the_factory_sound() {
+        let dir = fresh("missing");
+        let mut p = Preset {
+            name: "Lost Snare".into(),
+            ..Preset::default()
+        };
+        p.pad_samples = vec![PadSampleRef {
+            pad: 3,
+            name: "snare".into(),
+            sha256: "ab".repeat(32),
+        }];
+        PresetStore::save_preset(&p, &dir.join("presets")).unwrap();
+        let mut r = rig_with(dir.clone(), ControllerSnapshot::default(), &["Fake A"]);
+        let idx = r
+            .app
+            .tick()
+            .preset_names
+            .iter()
+            .position(|n| n == "Lost Snare");
+        r.app.handle_action(UiAction::SelectPreset(idx.unwrap()));
+        assert_eq!(
+            r.app.tick().status,
+            "missing sample snare on pad 4: drop the WAV again"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+        r.app.tick();
+        assert!(r.app.loaded_pads().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_import_saves_nothing_and_says_why() {
+        let dir = fresh("noimport");
+        let wav = write_wav(&dir.join("in"), "hat", 0.2);
+        let mut r = rig_with(dir.clone(), ControllerSnapshot::default(), &["Fake A"]);
+        r.app.handle_action(UiAction::DropWav {
+            pad: 0,
+            path: wav.clone(),
+        });
+        wait_for("loaded", || has_samples(&mut r));
+        std::fs::remove_file(&wav).unwrap();
+        r.app.handle_action(UiAction::SavePreset("Broken".into()));
+        wait_for("save result", || {
+            r.app.tick().status.starts_with("save failed")
+        });
+        assert!(
+            r.app.status().contains("sample on pad 1"),
+            "{}",
+            r.app.status()
+        );
+        assert!(!dir.join("presets").join("Broken.ron").exists());
+        assert!(!r.app.tick().preset_names.iter().any(|n| n == "Broken"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn controller_actions_reach_the_hub_client() {
         let mut r = rig(
@@ -1039,6 +1432,7 @@ mod tests {
             Box::new(midi),
             dir.join("presets"),
             dir.join("settings.ron"),
+            SampleLibrary::new(dir.join("samples")),
         );
         assert_eq!(app.tick().status, "audio: no audio output devices found");
     }

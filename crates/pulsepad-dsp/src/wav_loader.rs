@@ -70,6 +70,13 @@ impl WavLoader {
         });
     }
 
+    /// Make any in-flight load for `pad` stale (its result will never be delivered).
+    pub fn cancel(&mut self, pad: usize) {
+        if let Some(s) = self.seq.get_mut(pad) {
+            *s += 1;
+        }
+    }
+
     /// Mark every in-flight request stale (call when the audio engine / sample rate changes).
     pub fn invalidate_all(&mut self) {
         self.epoch += 1;
@@ -124,6 +131,25 @@ mod tests {
             l.poll().is_empty(),
             "stale result for the same pad must be dropped"
         );
+    }
+
+    #[test]
+    fn a_cancelled_load_is_never_delivered() {
+        let mut l = WavLoader::default();
+        let (release, gate) = mpsc::channel::<()>();
+        l.request_with(5, "slow.wav".into(), move || {
+            let _ = gate.recv();
+            buf("slow")
+        });
+        l.request_with(6, "other.wav".into(), || buf("other"));
+        l.cancel(5);
+        l.cancel(99); // out of range: ignored
+        release.send(()).unwrap();
+        let got = drain_until(&mut l, 2);
+        std::thread::sleep(Duration::from_millis(100));
+        let mut pads: Vec<_> = got.iter().map(|g| g.pad).collect();
+        pads.extend(l.poll().iter().map(|g| g.pad));
+        assert_eq!(pads, vec![6]);
     }
 
     #[test]

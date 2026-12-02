@@ -16,6 +16,7 @@ midir = { version = "0.10", optional = true }
 dirs = "6"
 serde.workspace = true
 ron.workspace = true
+sha2.workspace = true
 egui.workspace = true
 
 [features]

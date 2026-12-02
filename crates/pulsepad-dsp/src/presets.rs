@@ -363,7 +363,10 @@ impl PresetStore {
         let text = ron::ser::to_string_pretty(preset, ron::ser::PrettyConfig::default())
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
         let path = dir.join(format!("{}.ron", file_stem(&preset.name)));
-        fs::write(&path, text)?;
+        // Temporary name, then rename: a crash never leaves half a preset.
+        let tmp = path.with_extension("ron.tmp");
+        fs::write(&tmp, text)?;
+        fs::rename(&tmp, &path)?;
         Ok(path)
     }
 
