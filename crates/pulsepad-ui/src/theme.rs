@@ -28,6 +28,8 @@ pub const AMBER_BRIGHT: Color32 = Color32::from_rgb(0xf0, 0xbe, 0x82);
 pub const TEXT: Color32 = Color32::from_rgb(0xa4, 0xa9, 0xb6);
 pub const TEXT_DIM: Color32 = Color32::from_rgb(0x5d, 0x62, 0x6f);
 /// Inactive graphite used for idle outlines.
+/// Control labels: between `TEXT_DIM` and `TEXT`, readable on module surfaces.
+pub const LABEL: Color32 = Color32::from_rgb(0x82, 0x87, 0x94);
 pub const GRAPHITE: Color32 = Color32::from_rgb(0x3a, 0x3f, 0x4b);
 /// Neutral label colour for module headers / brand / static readouts (never amber).
 pub const HEADER_TEXT: Color32 = TEXT_DIM;

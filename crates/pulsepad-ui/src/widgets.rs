@@ -1,8 +1,8 @@
 //! Small reusable vector-studio widgets. All return `Some(new_value)` only on user change.
 use crate::theme::*;
 use egui::{
-    epaint::StrokeKind, Align2, Color32, CornerRadius, FontId, Rect, RichText, Sense, Stroke, Ui,
-    Vec2,
+    epaint::StrokeKind, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke,
+    Ui, Vec2,
 };
 
 pub fn caption(ui: &mut Ui, text: &str) {
@@ -63,7 +63,7 @@ pub fn param_slider(
     let (lo, hi) = range;
     let desired = Vec2::new(
         (ui.available_width() - 1.0).floor().clamp(60.0, 400.0),
-        16.0,
+        18.0,
     );
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click_and_drag());
     let span = (hi - lo).max(f32::EPSILON);
@@ -83,22 +83,41 @@ pub fn param_slider(
         },
     );
     p.rect_stroke(rect, CornerRadius::same(2), hairline(), StrokeKind::Inside);
+    // Value marker: short ticks on the top and bottom edges, never through the text.
+    let mark = Stroke::new(
+        1.5,
+        if dragging {
+            AMBER
+        } else if resp.hovered() {
+            TEXT
+        } else {
+            TEXT_DIM
+        },
+    );
+    let mx = fill.right().clamp(rect.left() + 1.0, rect.right() - 1.0);
     p.line_segment(
-        [fill.right_top(), fill.right_bottom()],
-        Stroke::new(1.0, if dragging { AMBER } else { TEXT_DIM }),
+        [Pos2::new(mx, rect.top()), Pos2::new(mx, rect.top() + 3.0)],
+        mark,
+    );
+    p.line_segment(
+        [
+            Pos2::new(mx, rect.bottom() - 3.0),
+            Pos2::new(mx, rect.bottom()),
+        ],
+        mark,
     );
     p.text(
-        rect.left_center() + Vec2::new(4.0, 0.0),
+        rect.left_center() + Vec2::new(5.0, 0.0),
         Align2::LEFT_CENTER,
         label,
-        FontId::monospace(9.5),
-        TEXT_DIM,
+        FontId::monospace(10.0),
+        LABEL,
     );
     p.text(
-        rect.right_center() - Vec2::new(4.0, 0.0),
+        rect.right_center() - Vec2::new(5.0, 0.0),
         Align2::RIGHT_CENTER,
         format!("{value:.decimals$}{unit}"),
-        FontId::monospace(9.5),
+        FontId::monospace(10.0),
         TEXT,
     );
     if (resp.dragged() || resp.clicked()) && resp.interact_pointer_pos().is_some() {

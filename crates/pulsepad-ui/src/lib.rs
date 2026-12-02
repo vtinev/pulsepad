@@ -20,7 +20,7 @@ use theme::*;
 use visualizer::Visualizer;
 
 /// Height of the bottom hardware rack panel (bays scroll vertically if they ever overflow).
-pub const RACK_HEIGHT: f32 = 188.0;
+pub const RACK_HEIGHT: f32 = 156.0;
 
 /// Panel rectangles from the last frame (layout diagnostics / tests).
 #[derive(Clone, Debug)]
