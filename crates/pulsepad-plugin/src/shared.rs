@@ -53,6 +53,7 @@ pub struct ViewShared {
     pub preset_index: usize,
     pub quantize_latch: bool,
     pub status: String,
+    pub pad_sample_names: Vec<(usize, String)>,
 }
 
 impl Default for ViewShared {
@@ -70,6 +71,7 @@ impl Default for ViewShared {
             preset_index: 0,
             quantize_latch: false,
             status: String::new(),
+            pad_sample_names: Vec::new(),
         }
     }
 }

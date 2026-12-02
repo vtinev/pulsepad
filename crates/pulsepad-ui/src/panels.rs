@@ -513,11 +513,10 @@ fn pad_label(st: &UiViewState, i: usize) -> String {
     match cfg.role {
         PadRole::Sampler | PadRole::Both => {
             let name = st
-                .preset
-                .sampler
-                .sample_path
-                .as_deref()
-                .and_then(|p| std::path::Path::new(p).file_stem().and_then(|s| s.to_str()))
+                .pad_sample_names
+                .iter()
+                .find(|(p, _)| *p == i)
+                .map(|(_, n)| n.as_str())
                 .unwrap_or("sample");
             name.chars().take(7).collect()
         }
@@ -1057,6 +1056,15 @@ mod tests {
             v[i].enabled = true;
         }
         v
+    }
+
+    #[test]
+    fn sampler_pad_label_shows_the_loaded_sample_name() {
+        let mut st = UiViewState::default();
+        st.preset.pads[0].role = PadRole::Sampler;
+        assert_eq!(pad_label(&st, 0), "sample");
+        st.pad_sample_names.push((0, "kick_long_01".into()));
+        assert_eq!(pad_label(&st, 0), "kick_lo");
     }
 
     #[test]

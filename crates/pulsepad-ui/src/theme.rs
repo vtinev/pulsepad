@@ -92,7 +92,7 @@ pub fn apply(ctx: &Context) {
         v.faint_bg_color = MODULE_A;
         v.override_text_color = Some(TEXT);
         v.selection.bg_fill = amber_fill();
-        v.selection.stroke = Stroke::new(1.0, AMBER);
+        v.selection.stroke = Stroke::new(1.0, TEXT);
         for w in [
             &mut v.widgets.noninteractive,
             &mut v.widgets.inactive,
@@ -183,6 +183,8 @@ mod tests {
         assert_ne!(v.widgets.hovered.bg_stroke.color, AMBER);
         assert_ne!(v.widgets.hovered.bg_stroke.color, AMBER_BRIGHT);
         assert_ne!(v.widgets.inactive.bg_stroke.color, AMBER);
+        assert_ne!(v.selection.stroke.color, AMBER);
+        assert_ne!(v.selection.stroke.color, AMBER_BRIGHT);
     }
 
     #[test]

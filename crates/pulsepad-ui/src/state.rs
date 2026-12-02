@@ -37,6 +37,8 @@ pub struct UiViewState {
     /// Host status / error line (empty = nothing to show). Shown as a neutral, auto-fading,
     /// dismissible line under the header.
     pub status: String,
+    /// File stems of user WAVs loaded onto pads, `(pad, name)`; shown on the pad labels.
+    pub pad_sample_names: Vec<(usize, String)>,
 }
 
 /// Preset / control edits. One variant per editable value so a plugin bridge can map each to a param.

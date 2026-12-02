@@ -266,6 +266,12 @@ impl Worker {
                             &bytes,
                         );
                     }
+                    {
+                        let name = file_stem(&done.path);
+                        let mut v = self.shared.view();
+                        v.pad_sample_names.retain(|(p, _)| *p != done.pad);
+                        v.pad_sample_names.push((done.pad, name));
+                    }
                     self.queue(EngineCommand::SwapPad { pad: done.pad, buf });
                 }
                 Err(e) if e.starts_with("missing WAV") => self.shared.view().status = e,

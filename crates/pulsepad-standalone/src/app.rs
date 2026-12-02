@@ -419,6 +419,13 @@ impl HostApp {
             })
             .collect();
         v.selected_controller = self.selected_controller.clone();
+        v.pad_sample_names = self
+            .pad_paths
+            .iter()
+            .filter_map(|(p, path)| {
+                Some((*p, path.file_stem()?.to_string_lossy().into_owned()))
+            })
+            .collect();
         v.focus_claimed = self.ui_client.has_focus();
         v.permission_hint = self.ui_client.permission_hint();
         v.visual.peak_l = self.peak.0;

@@ -251,10 +251,6 @@ mod tests {
             for st in [state(ControllerKind::DualSense), with_banner.clone()] {
                 let r = settle(size, &st, true);
                 let screen = Rect::from_min_size(egui::Pos2::ZERO, size);
-                eprintln!(
-                    "DBG {size:?} hdr {:?} rack {:?} L {:?} R {:?} C {:?} {:?}",
-                    r.header, r.rack, r.left, r.right, r.center, r.rack_bays
-                );
                 assert!(
                     r.header.height() <= HEADER_MAX,
                     "{size:?} header {} > {HEADER_MAX}",
