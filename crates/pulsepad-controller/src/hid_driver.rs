@@ -75,9 +75,18 @@ mod driver {
     }
 
     impl DualSenseHidDriver {
-        pub fn new(claimed: ClaimedSlots) -> Self {
-            Self {
-                api: HidApi::new().expect("hidapi init"),
+        /// `None` when hidapi cannot initialise (the hub then falls through to gilrs instead
+        /// of panicking on its thread).
+        pub fn new(claimed: ClaimedSlots) -> Option<Self> {
+            let api = match HidApi::new() {
+                Ok(api) => api,
+                Err(e) => {
+                    eprintln!("pulsepad: hidapi init failed ({e}); DualSense raw HID disabled, falling back to gilrs");
+                    return None;
+                }
+            };
+            Some(Self {
+                api,
                 open: None,
                 claimed,
                 imu: ImuFusion::new(),
@@ -86,7 +95,7 @@ mod driver {
                 last: None,
                 bt_seq: 0,
                 id: String::new(),
-            }
+            })
         }
 
         fn scan(&mut self) {

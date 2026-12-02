@@ -357,9 +357,9 @@ fn default_driver() -> Box<dyn ControllerDriver> {
     let claimed = crate::ClaimedSlots::new();
     let mut drivers: Vec<Box<dyn ControllerDriver>> = Vec::new();
     #[cfg(feature = "hid")]
-    drivers.push(Box::new(crate::hid_driver::DualSenseHidDriver::new(
-        claimed.clone(),
-    )));
+    if let Some(d) = crate::hid_driver::DualSenseHidDriver::new(claimed.clone()) {
+        drivers.push(Box::new(d));
+    }
     #[cfg(feature = "gilrs")]
     if let Some(d) = crate::gilrs_driver::GilrsFallbackDriver::new(claimed.clone()) {
         drivers.push(Box::new(d));
