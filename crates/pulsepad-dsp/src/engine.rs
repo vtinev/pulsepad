@@ -89,6 +89,12 @@ pub struct AudioEngine {
     fade_left: usize,
     fade_total: usize,
     drone_on: bool,
+    /// Cleared by panic: the drone stays off until the next preset load.
+    drone_enabled: bool,
+    /// Holders (pads + drone) per MIDI note; the synth note is released with the last one.
+    note_refs: [u8; 128],
+    /// Remaining de-click ramp after a panic; FX tails are flushed when it ends.
+    flush_left: usize,
     sub_lp: f32,
     sub_lp_a: f32,
     sub_env: f32,
@@ -133,6 +139,9 @@ impl AudioEngine {
             fade_left: 0,
             fade_total: ((DECLICK_S * sr) as usize).max(1),
             drone_on: false,
+            drone_enabled: true,
+            note_refs: [0; 128],
+            flush_left: 0,
             sub_lp: 0.0,
             sub_lp_a: 1.0 - (-TAU * SUB_LP_HZ / sr).exp(),
             sub_env: 0.0,
@@ -184,11 +193,37 @@ impl AudioEngine {
         self.synth.panic();
         self.sampler.silence();
         self.synth.set_pitch_ratio(1.0);
-        self.prev_pads = 0;
-        self.synth_notes = [SmallNoteSet::default(); PAD_COUNT];
-        self.drone_on = false;
+        self.silence_voices_state();
+        self.drone_enabled = true;
         self.hit_env = 0.0;
         self.fade_left = if self.preset.mute_internal_audio { self.fade_total } else { 0 };
+    }
+
+    /// Forget every held synth note (voices are ramped out by `synth.panic()`).
+    fn silence_voices_state(&mut self) {
+        // Anything the router still reports as sounding (flush did not fit) is not a new pad start.
+        self.prev_pads = self.router.sounding_pads();
+        self.synth_notes = [SmallNoteSet::default(); PAD_COUNT];
+        self.note_refs = [0; 128];
+        self.drone_on = false;
+    }
+
+    fn acquire_note(&mut self, note: u8, vel: f32) {
+        let r = &mut self.note_refs[(note & 127) as usize];
+        *r = r.saturating_add(1);
+        if *r == 1 {
+            self.synth.note_on(note, vel);
+        }
+    }
+
+    fn release_note(&mut self, note: u8) {
+        let r = &mut self.note_refs[(note & 127) as usize];
+        if *r > 0 {
+            *r -= 1;
+            if *r == 0 {
+                self.synth.note_off(note);
+            }
+        }
     }
 
     fn reclaim<T>(tx: &mut rtrb::Producer<Reclaimed>, item: T, wrap: impl FnOnce(T) -> Reclaimed) {
@@ -239,7 +274,13 @@ impl AudioEngine {
             self.pending_pos = 0;
             self.pending_n = 0;
         }
-        let frame = self.router.process(snap, &self.preset, dt, &mut out_midi[mc..]);
+        // The router gets no room until the queued flush is fully sent, so no NoteOn can
+        // overtake (and then be cancelled by) a pending NoteOff / AllNotesOff. If the flush left fewer than 4 free
+        // slots the router also gets nothing (its partial-chord rule assumes it sees the whole
+        // buffer); pads then start one block later.
+        let queue_left = self.pending_pos < self.pending_n || (mc > 0 && out_midi.len() - mc < 4);
+        let room: &mut [MidiEvent] = if queue_left { &mut [] } else { &mut out_midi[mc..] };
+        let frame = self.router.process(snap, &self.preset, dt, room);
         mc += frame.midi_count;
         self.last_buttons = if snap.connected { snap.buttons } else { 0 };
 
@@ -263,8 +304,12 @@ impl AudioEngine {
                     let vel = apply_curve(0.8, 0.0, curve).clamp(0.01, 1.0);
                     if role != PadRole::Sampler {
                         let mut set = SmallNoteSet::default();
+                        let mut held = SmallNoteSet::default();
                         for &note in self.router.pad_notes(i) {
-                            self.synth.note_on(note, vel);
+                            held.push(note);
+                        }
+                        for &note in held.as_slice() {
+                            self.acquire_note(note, vel);
                             set.push(note);
                         }
                         self.synth_notes[i] = set;
@@ -277,17 +322,27 @@ impl AudioEngine {
             if stopped & bit != 0 {
                 let set = self.synth_notes[i];
                 for &note in set.as_slice() {
-                    self.synth.note_off(note);
+                    self.release_note(note);
                 }
                 self.synth_notes[i] = SmallNoteSet::default();
             }
         }
 
-        if !muted && !self.drone_on && !self.synth.is_panicking() {
+        if frame.panic_triggered {
+            // Same audio-side work as a preset switch: ramp voices out, forget held notes and
+            // flush delay/reverb tails behind a de-click ramp. Drone stays off until a preset load.
+            self.synth.panic();
+            self.sampler.silence();
+            self.silence_voices_state();
+            self.drone_enabled = false;
+            self.flush_left = self.fade_total;
+        }
+
+        if !muted && self.drone_enabled && !self.drone_on && !self.synth.is_panicking() {
             if let Some(root) = self.preset.drone_note {
                 let root = root.min(115);
                 for off in [0u8, 7, 12] {
-                    self.synth.note_on(root + off, 0.6);
+                    self.acquire_note(root + off, 0.6);
                 }
                 self.drone_on = true;
             }
@@ -343,6 +398,14 @@ impl AudioEngine {
                     self.fade_left = self.fade_left.saturating_sub(1);
                     ol *= g;
                     or *= g;
+                } else if self.flush_left > 0 {
+                    let g = self.flush_left as f32 / self.fade_total as f32;
+                    self.flush_left -= 1;
+                    ol *= g;
+                    or *= g;
+                    if self.flush_left == 0 {
+                        self.fx.reset();
+                    }
                 }
                 out_l[i] = ol;
                 out_r[i] = or;
@@ -762,5 +825,148 @@ mod tests {
         }
         COUNTING.with(|c| c.set(false));
         assert_eq!(ALLOCS.with(|a| a.get()), 0, "audio path allocated/freed");
+    }
+
+    fn short_release(mut p: Preset) -> Preset {
+        p.synth.release_s = 0.05;
+        p
+    }
+
+    #[test]
+    fn panic_chord_silences_drone_and_fx_tails_and_drone_stays_off_until_preset_load() {
+        let (mut e, _rx) = engine();
+        let preset = factory_presets()[2].clone(); // 03 drone
+        e.load_preset(preset.clone());
+        let mut o = Out::new();
+        let mut s = snap();
+        let mut max = 0.0f32;
+        for _ in 0..150 {
+            block(&mut e, &s, &mut o);
+            max = max.max(peak(&o));
+        }
+        assert!(max > 0.005, "drone audible {max}");
+        s.set_button(ControlId::Options, true);
+        s.set_button(ControlId::Create, true);
+        let (t, _) = block(&mut e, &s, &mut o);
+        assert!(t.panic_triggered);
+        for _ in 0..20 {
+            block(&mut e, &s, &mut o);
+        }
+        for _ in 0..300 {
+            let (t, _) = block(&mut e, &s, &mut o);
+            assert!(peak(&o) < 1e-3, "not silent after panic: {}", peak(&o));
+            assert_eq!(t.voice_mask, 0);
+        }
+        s = snap();
+        for _ in 0..100 {
+            block(&mut e, &s, &mut o);
+            assert!(peak(&o) < 1e-3, "drone restarted after panic");
+        }
+        // pad still works after panic
+        s.set_button(ControlId::Cross, true);
+        let mut max = 0.0f32;
+        for _ in 0..60 {
+            block(&mut e, &s, &mut o);
+            max = max.max(peak(&o));
+        }
+        assert!(max > 0.005);
+        // a new preset load brings the drone back
+        s = snap();
+        e.load_preset(preset);
+        let mut max = 0.0f32;
+        for _ in 0..150 {
+            block(&mut e, &s, &mut o);
+            max = max.max(peak(&o));
+        }
+        assert!(max > 0.005);
+    }
+
+    #[test]
+    fn releasing_one_chord_keeps_notes_shared_with_another_held_pad() {
+        let (mut e, _rx) = engine();
+        e.load_preset(short_release(factory_presets()[5].clone())); // 06 chords
+        let mut o = Out::new();
+        let mut s = snap();
+        s.set_button(ControlId::Cross, true); // degrees 0,2,4,6
+        s.set_button(ControlId::Square, true); // degrees 2,4,6,8
+        for _ in 0..20 {
+            block(&mut e, &s, &mut o);
+        }
+        s.set_button(ControlId::Cross, false);
+        let mut t = block(&mut e, &s, &mut o).0;
+        for _ in 0..80 {
+            t = block(&mut e, &s, &mut o).0;
+        }
+        assert_eq!(t.active_voices, 4, "Square's 4 chord tones must keep sounding");
+        s.set_button(ControlId::Square, false);
+        for _ in 0..80 {
+            t = block(&mut e, &s, &mut o).0;
+        }
+        assert_eq!(t.active_voices, 0);
+    }
+
+    #[test]
+    fn drone_note_survives_pad_press_and_release_on_the_same_note() {
+        let (mut e, _rx) = engine();
+        e.load_preset(short_release(factory_presets()[2].clone())); // drone 45/52/57, pad 0 = 57
+        let mut o = Out::new();
+        let mut s = snap();
+        for _ in 0..10 {
+            block(&mut e, &s, &mut o);
+        }
+        s.set_button(ControlId::Cross, true);
+        for _ in 0..20 {
+            block(&mut e, &s, &mut o);
+        }
+        s.set_button(ControlId::Cross, false);
+        let mut t = block(&mut e, &s, &mut o).0;
+        for _ in 0..80 {
+            t = block(&mut e, &s, &mut o).0;
+        }
+        assert_eq!(t.active_voices, 3, "drone voices must survive");
+    }
+
+    #[test]
+    fn tiny_midi_buffer_drains_switch_flush_before_any_new_note_on() {
+        let (mut e, _rx) = engine();
+        let presets = factory_presets();
+        e.load_preset(presets[5].clone());
+        let mut o = Out::new();
+        let mut s = snap();
+        s.set_button(ControlId::Cross, true);
+        s.set_button(ControlId::Square, true);
+        let mut pre: Vec<MidiEvent> = Vec::new();
+        for _ in 0..10 {
+            pre.extend(block(&mut e, &s, &mut o).1);
+        }
+        e.load_preset(presets[5].clone()); // switch: >2 queued NoteOffs
+        let mut tiny = [MidiEvent::AllNotesOff { ch: 0 }; 4];
+        s = snap();
+        s.set_button(ControlId::DpadUp, true); // a pad that was not held
+        let mut log: Vec<MidiEvent> = Vec::new();
+        let mut masks = Vec::new();
+        for _ in 0..40 {
+            let t = e.process_block(&s, &mut o.l, &mut o.r, &mut tiny);
+            log.extend_from_slice(&tiny[..t.midi_count]);
+            masks.push(t.pad_mask);
+        }
+        let first_on = log.iter().position(|x| matches!(x, MidiEvent::NoteOn { .. }));
+        // The flush (NoteOffs + AllNotesOff) completes before the first NoteOn of the new press.
+        let all_off = log.iter().position(|x| matches!(x, MidiEvent::AllNotesOff { .. })).unwrap();
+        assert!(first_on.is_some_and(|f| f > all_off), "{log:?}");
+        let mut bal = std::collections::HashMap::<u8, i32>::new();
+        for x in pre.iter().chain(&log) {
+            match x {
+                MidiEvent::NoteOn { note, .. } => *bal.entry(*note).or_default() += 1,
+                MidiEvent::NoteOff { note, .. } => *bal.entry(*note).or_default() -= 1,
+                _ => {}
+            }
+        }
+        // DpadUp still held: only its chord is on; nothing orphaned from the old preset's pads.
+        let held: i32 = bal.values().sum();
+        assert_eq!(held, 4, "{bal:?}");
+        assert!(bal.values().all(|&c| c == 0 || c == 1));
+        // No fake pad start: pad mask has exactly pad 4 once playing.
+        assert_eq!(*masks.last().unwrap(), 1 << 4);
     }
 }

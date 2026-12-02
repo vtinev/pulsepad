@@ -301,25 +301,32 @@ impl ControlRouter {
     }
 
     /// All-or-nothing chord start (partial only if the buffer can never fit the chord).
+    /// A NoteOn is sent only for notes that are not already sounding (another pad holds
+    /// them), so the MIDI stream stays balanced: one NoteOn / one NoteOff per note.
     fn start_pad(&mut self, i: usize, set: SmallNoteSet, vel: f32, out: &mut Out) {
-        let k = set.len as usize;
+        let need = set.as_slice().iter().filter(|&&n| !self.is_active(n)).count();
         let room = out.buf.len() - out.n;
-        let take = if room >= k {
-            k
+        let mut allow = if room >= need {
+            need
         } else if out.n == 0 {
             room
         } else {
             0
         };
-        if take == 0 {
-            out.dropped += k;
+        if need > 0 && allow == 0 {
+            out.dropped += need;
             return;
         }
         let mut got = SmallNoteSet::default();
-        for &note in &set.as_slice()[..take] {
-            out.push(MidiEvent::NoteOn { ch: CH, note, vel });
-            self.set_active(note, true);
-            got.push(note);
+        for &note in set.as_slice() {
+            if self.is_active(note) {
+                got.push(note);
+            } else if allow > 0 {
+                out.push(MidiEvent::NoteOn { ch: CH, note, vel });
+                self.set_active(note, true);
+                got.push(note);
+                allow -= 1;
+            }
         }
         self.pad_notes[i] = got;
     }
@@ -800,5 +807,73 @@ mod tests {
         s = snap();
         let f = r.process(&s, &p, 0.0026, &mut b);
         assert_eq!(count(&b[..f.midi_count]).1, 4);
+    }
+
+    #[test]
+    fn overlapping_chords_send_exactly_one_note_on_and_off_per_note() {
+        let mut r = ControlRouter::new();
+        let p = chord_preset();
+        let mut b = buf();
+        let mut s = snap();
+        let mut ons = std::collections::HashMap::<u8, i32>::new();
+        let mut offs = std::collections::HashMap::<u8, i32>::new();
+        let mut rec = |ev: &[MidiEvent]| {
+            for e in ev {
+                match e {
+                    MidiEvent::NoteOn { note, .. } => *ons.entry(*note).or_default() += 1,
+                    MidiEvent::NoteOff { note, .. } => *offs.entry(*note).or_default() += 1,
+                    _ => {}
+                }
+            }
+        };
+        s.set_button(ControlId::Cross, true); // degrees 0,2,4,6
+        let f = r.process(&s, &p, 0.0026, &mut b);
+        rec(&b[..f.midi_count]);
+        s.set_button(ControlId::Square, true); // degrees 2,4,6,8: 3 shared
+        let f = r.process(&s, &p, 0.0026, &mut b);
+        assert_eq!(count(&b[..f.midi_count]), (1, 0));
+        rec(&b[..f.midi_count]);
+        s.set_button(ControlId::Cross, false);
+        let f = r.process(&s, &p, 0.0026, &mut b);
+        assert_eq!(count(&b[..f.midi_count]), (0, 1)); // only the unshared note
+        rec(&b[..f.midi_count]);
+        s.set_button(ControlId::Square, false);
+        let f = r.process(&s, &p, 0.0026, &mut b);
+        rec(&b[..f.midi_count]);
+        assert_eq!(ons.len(), 5);
+        assert!(ons.values().all(|&c| c == 1), "{ons:?}");
+        assert_eq!(ons, offs);
+        assert_eq!(r.active_note_count(), 0);
+    }
+
+    #[test]
+    fn overlapping_chords_with_tiny_buffer_stay_balanced_and_stuck_free() {
+        let mut r = ControlRouter::new();
+        let p = chord_preset();
+        let mut s = snap();
+        let mut bal = std::collections::HashMap::<u8, i32>::new();
+        let step = |r: &mut ControlRouter, s: &ControllerSnapshot, bal: &mut std::collections::HashMap<u8, i32>| {
+            let mut tiny = [MidiEvent::AllNotesOff { ch: 0 }; 2];
+            let f = r.process(s, &p, 0.0026, &mut tiny);
+            for e in &tiny[..f.midi_count] {
+                match e {
+                    MidiEvent::NoteOn { note, .. } => *bal.entry(*note).or_default() += 1,
+                    MidiEvent::NoteOff { note, .. } => *bal.entry(*note).or_default() -= 1,
+                    _ => {}
+                }
+            }
+        };
+        s.set_button(ControlId::Cross, true);
+        s.set_button(ControlId::Square, true);
+        for _ in 0..12 {
+            step(&mut r, &s, &mut bal);
+        }
+        assert!(bal.values().all(|&c| c == 0 || c == 1), "{bal:?}");
+        s = snap();
+        for _ in 0..30 {
+            step(&mut r, &s, &mut bal);
+        }
+        assert!(bal.values().all(|&c| c == 0), "{bal:?}");
+        assert_eq!((r.active_note_count(), r.sounding_pads()), (0, 0));
     }
 }
