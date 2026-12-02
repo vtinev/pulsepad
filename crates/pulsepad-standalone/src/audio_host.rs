@@ -90,6 +90,22 @@ pub struct StreamChoice {
     pub format: SampleKind,
 }
 
+/// Make device names distinct by numbering repeats ("Speakers", "Speakers #2"), so that a label
+/// always identifies exactly one device.
+pub fn unique_labels(names: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(names.len());
+    for name in names {
+        let mut label = name.clone();
+        let mut n = 2;
+        while out.contains(&label) {
+            label = format!("{name} #{n}");
+            n += 1;
+        }
+        out.push(label);
+    }
+    out
+}
+
 /// Index of the device to open: the requested one, else the system default, else the first.
 pub fn choose_device(
     names: &[String],
@@ -560,10 +576,20 @@ mod cpal_backend {
             }
         }
 
+        /// On Windows the plain name is just "Speakers" for most devices; the hardware name
+        /// (cpal's `driver`) tells them apart.
         fn name_of(d: &cpal::Device) -> String {
-            d.description()
-                .map(|d| d.name().to_string())
-                .unwrap_or_else(|_| "Unknown device".into())
+            match d.description() {
+                Ok(d) => match d.driver() {
+                    Some(hw) if cfg!(windows) => format!("{} ({hw})", d.name()),
+                    _ => d.name().to_string(),
+                },
+                Err(_) => "Unknown device".into(),
+            }
+        }
+
+        fn labels(devices: &[cpal::Device]) -> Vec<String> {
+            unique_labels(devices.iter().map(Self::name_of).collect())
         }
 
         fn devices(&self) -> Vec<cpal::Device> {
@@ -696,7 +722,7 @@ mod cpal_backend {
 
     impl AudioBackend for CpalBackend {
         fn output_devices(&self) -> Vec<String> {
-            self.devices().iter().map(Self::name_of).collect()
+            Self::labels(&self.devices())
         }
 
         fn open(
@@ -706,8 +732,13 @@ mod cpal_backend {
         ) -> Result<StreamInfo, String> {
             self.close();
             let devices = self.devices();
-            let names: Vec<String> = devices.iter().map(Self::name_of).collect();
-            let default_name = self.host.default_output_device().map(|d| Self::name_of(&d));
+            let names = Self::labels(&devices);
+            // Names can repeat, so the system default is located by its id.
+            let default_id = self.host.default_output_device().and_then(|d| d.id().ok());
+            let default_name = devices
+                .iter()
+                .position(|d| default_id.is_some() && d.id().ok() == default_id)
+                .map(|i| names[i].clone());
             let idx = choose_device(&names, cfg.device.as_deref(), default_name.as_deref())
                 .ok_or("no audio output devices found")?;
             let device = &devices[idx];
@@ -731,7 +762,7 @@ mod cpal_backend {
             stream.play().map_err(|e| e.to_string())?;
             self.stream = Some(stream);
             Ok(StreamInfo {
-                device: caps.name,
+                device: names[idx].clone(),
                 sample_rate: attempt.sample_rate,
                 channels: attempt.channels,
                 buffer_frames: match attempt.buffer {
@@ -771,6 +802,16 @@ mod tests {
             default_sample_rate: dsr,
             default_channels: 2,
         }
+    }
+
+    /// Regression: with two devices named "Speakers" the first was opened even when the second
+    /// was the system default.
+    #[test]
+    fn devices_sharing_a_name_stay_distinguishable() {
+        let l = unique_labels(vec!["Speakers".into(), "Speakers".into(), "HDMI".into()]);
+        assert_eq!(l, ["Speakers", "Speakers #2", "HDMI"]);
+        assert_eq!(choose_device(&l, None, Some(&l[1])), Some(1));
+        assert_eq!(choose_device(&l, Some("Speakers #2"), Some(&l[0])), Some(1));
     }
 
     #[test]
