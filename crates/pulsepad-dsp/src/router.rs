@@ -109,8 +109,74 @@ const PAD_BUTTONS: [ControlId; PAD_COUNT] = [
     ControlId::DpadRight,
 ];
 const SMOOTH_TAU_S: f32 = 0.005;
-const CC_FILTER_CUTOFF: u8 = 74;
-const CC_FILTER_RESONANCE: u8 = 71;
+
+/// Fixed MIDI mapping of every mod-matrix target (all on channel 1, zero-alloc, emitted only
+/// when the 7-bit quantised value changes). Bipolar `Pan` is centred (-1..1 -> 0..127, rest =
+/// 64); every other CC target sends the modulation value clamped to 0..1. `Pitch` is sent as
+/// a pitch-bend (-1..1, centre = no bend). `None` has no output.
+///
+/// | target          | message      |
+/// |-----------------|--------------|
+/// | Pitch           | PitchBend    |
+/// | Volume          | CC 7         |
+/// | Pan             | CC 10        |
+/// | FilterResonance | CC 71        |
+/// | FilterCutoff    | CC 74        |
+/// | ReverbWet       | CC 91        |
+/// | DelayWet        | CC 94        |
+/// | FilterDrive     | CC 16        |
+/// | Bitcrush        | CC 17        |
+/// | DelayFeedback   | CC 18        |
+/// | DelayTime       | CC 19        |
+/// | SamplerStart    | CC 20        |
+/// | SamplerPitch    | CC 21        |
+pub fn mod_target_cc(t: ModTarget) -> Option<u8> {
+    use ModTarget::*;
+    Some(match t {
+        None | Pitch => return Option::None,
+        Volume => 7,
+        Pan => 10,
+        FilterResonance => 71,
+        FilterCutoff => 74,
+        ReverbWet => 91,
+        DelayWet => 94,
+        FilterDrive => 16,
+        Bitcrush => 17,
+        DelayFeedback => 18,
+        DelayTime => 19,
+        SamplerStart => 20,
+        SamplerPitch => 21,
+    })
+}
+
+const MIDI_TARGETS: [ModTarget; 13] = [
+    ModTarget::Pitch,
+    ModTarget::Volume,
+    ModTarget::FilterCutoff,
+    ModTarget::FilterResonance,
+    ModTarget::FilterDrive,
+    ModTarget::Bitcrush,
+    ModTarget::DelayFeedback,
+    ModTarget::DelayWet,
+    ModTarget::ReverbWet,
+    ModTarget::SamplerStart,
+    ModTarget::SamplerPitch,
+    ModTarget::DelayTime,
+    ModTarget::Pan,
+];
+
+/// Wire value (0..1 for CCs, -1..1 for bend) of a modulation value `v` for `t`.
+fn midi_wire_value(t: ModTarget, v: f32) -> f32 {
+    match t {
+        ModTarget::Pitch => v,
+        ModTarget::Pan => v * 0.5 + 0.5,
+        _ => v.clamp(0.0, 1.0),
+    }
+}
+
+fn q7(x: f32) -> i32 {
+    (x * 127.0).round() as i32
+}
 
 struct Out<'a> {
     buf: &'a mut [MidiEvent],
@@ -144,8 +210,8 @@ pub struct ControlRouter {
     prev_panic: bool,
     pending_all_off: bool,
     smoothed: [f32; 32],
-    /// Last emitted Pitch / Cutoff / Resonance values.
-    last_sent: [f32; 3],
+    /// Last emitted wire value per mod target index (initialised to the rest value).
+    last_sent: [f32; 32],
 }
 
 impl Default for ControlRouter {
@@ -200,7 +266,15 @@ impl ControlRouter {
             prev_panic: false,
             pending_all_off: false,
             smoothed: [0.0; 32],
-            last_sent: [0.0; 3],
+            last_sent: {
+                let mut l = [0.0; 32];
+                for t in MIDI_TARGETS {
+                    if let Some(i) = mod_target_index(t) {
+                        l[i] = midi_wire_value(t, 0.0);
+                    }
+                }
+                l
+            },
         }
     }
 
@@ -429,28 +503,25 @@ impl ControlRouter {
             mod_values[i] = self.smoothed[i];
         }
 
-        // Continuous controller output for targets with a MIDI hook.
-        let hooks: [(usize, usize); 3] = [(0, 0), (2, 1), (3, 2)];
-        for (ti, li) in hooks {
-            let v = mod_values[ti];
-            let v = if li == 0 { v } else { v.clamp(0.0, 1.0) };
-            if (v - self.last_sent[li]).abs() > 0.002 {
-                let ev = match li {
-                    0 => MidiEvent::PitchBend { ch: CH, value: v },
-                    1 => MidiEvent::ControlChange {
-                        ch: CH,
-                        cc: CC_FILTER_CUTOFF,
-                        value: v,
-                    },
-                    _ => MidiEvent::ControlChange {
-                        ch: CH,
-                        cc: CC_FILTER_RESONANCE,
-                        value: v,
-                    },
-                };
-                if out.push(ev) {
-                    self.last_sent[li] = v;
-                }
+        // Continuous controller output for every target (see `mod_target_cc`). Sent only when
+        // the value changed; always leaves one slot free so a pending AllNotesOff still fits.
+        for t in MIDI_TARGETS {
+            let Some(i) = mod_target_index(t) else { continue };
+            let v = midi_wire_value(t, mod_values[i]);
+            let changed = if t == ModTarget::Pitch {
+                (v - self.last_sent[i]).abs() > 0.002
+            } else {
+                q7(v) != q7(self.last_sent[i])
+            };
+            if !changed || !out.has_room_beyond_reserve() {
+                continue;
+            }
+            let ev = match mod_target_cc(t) {
+                Some(cc) => MidiEvent::ControlChange { ch: CH, cc, value: v },
+                Option::None => MidiEvent::PitchBend { ch: CH, value: v },
+            };
+            if out.push(ev) {
+                self.last_sent[i] = v;
             }
         }
 
@@ -476,6 +547,95 @@ mod tests {
     }
     fn buf() -> [MidiEvent; 32] {
         [MidiEvent::AllNotesOff { ch: 0 }; 32]
+    }
+
+    fn drive(slot_target: ModTarget, src: ModSource, set: impl Fn(&mut ControllerSnapshot, f32)) {
+        let mut p = Preset::default();
+        p.mod_slots = vec![ModSlot { enabled: true, source: src, target: slot_target, depth: 1.0 }];
+        let mut r = ControlRouter::new();
+        let mut b = buf();
+        let mut s = snap();
+        set(&mut s, 1.0);
+        let mut got = Vec::new();
+        for _ in 0..300 {
+            let f = r.process(&s, &p, 0.0026, &mut b);
+            got.extend_from_slice(&b[..f.midi_count]);
+        }
+        let want_cc = mod_target_cc(slot_target);
+        let last = got.last().copied();
+        match (want_cc, last) {
+            (Some(cc), Some(MidiEvent::ControlChange { ch: 0, cc: c, value })) => {
+                assert_eq!(c, cc, "{slot_target:?}");
+                assert!(value > 0.95, "{slot_target:?} {value}");
+            }
+            (None, Some(MidiEvent::PitchBend { ch: 0, value })) => assert!(value > 0.95),
+            (_, other) => panic!("{slot_target:?}: unexpected {other:?}"),
+        }
+        assert!(got.iter().all(|e| !matches!(e, MidiEvent::NoteOn { .. })));
+        // unchanged input -> nothing more
+        for _ in 0..50 {
+            assert_eq!(r.process(&s, &p, 0.0026, &mut b).midi_count, 0, "{slot_target:?}");
+        }
+    }
+
+    #[test]
+    fn every_mod_target_emits_its_documented_midi_only_on_change() {
+        for t in MIDI_TARGETS {
+            drive(t, ModSource::L2, |s, v| s.l2 = v);
+        }
+        let mut seen = std::collections::HashSet::new();
+        for t in MIDI_TARGETS {
+            if let Some(cc) = mod_target_cc(t) {
+                assert!(seen.insert(cc), "duplicate CC {cc}");
+            }
+        }
+        assert_eq!(seen.len(), 12);
+    }
+
+    #[test]
+    fn preset_07_every_mapped_control_reaches_midi_and_rest_state_is_silent() {
+        let p = crate::presets::factory_presets()[6].clone();
+        for slot in p.mod_slots.iter().filter(|s| s.enabled) {
+            assert!(
+                slot.target == ModTarget::Pitch || mod_target_cc(slot.target).is_some(),
+                "{:?} has no MIDI mapping",
+                slot.target
+            );
+        }
+        // at rest (all controls neutral): nothing is emitted, not even Pan's centre
+        let mut r = ControlRouter::new();
+        let mut b = buf();
+        for _ in 0..100 {
+            assert_eq!(r.process(&snap(), &p, 0.0026, &mut b).midi_count, 0);
+        }
+        // L2 -> CC7, R2 -> CC17, right stick Y -> CC16
+        let mut s = snap();
+        s.l2 = 1.0;
+        s.r2 = 1.0;
+        let mut got = Vec::new();
+        for _ in 0..200 {
+            let f = r.process(&s, &p, 0.0026, &mut b);
+            got.extend_from_slice(&b[..f.midi_count]);
+        }
+        for cc in [7u8, 17] {
+            assert!(
+                got.iter().any(|e| matches!(e, MidiEvent::ControlChange { cc: c, .. } if *c == cc)),
+                "CC{cc} missing in {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn nan_modulation_input_emits_no_midi() {
+        let mut p = Preset::default();
+        p.mod_slots = vec![ModSlot { enabled: true, source: ModSource::L2, target: ModTarget::Pan, depth: f32::NAN }];
+        let mut r = ControlRouter::new();
+        let mut b = buf();
+        let mut s = snap();
+        s.l2 = f32::NAN;
+        for _ in 0..50 {
+            assert_eq!(r.process(&s, &p, 0.0026, &mut b).midi_count, 0);
+        }
     }
 
     #[test]
