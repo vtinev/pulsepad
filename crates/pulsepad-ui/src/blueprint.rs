@@ -165,10 +165,10 @@ fn dpad(c: Pos2) -> Vec<(ControlId, Shape)> {
     ]
 }
 
-fn sticks(l: Pos2, r: Pos2) -> Vec<(ControlId, Shape)> {
+fn sticks(l: Pos2, r: Pos2, rad: f32) -> Vec<(ControlId, Shape)> {
     vec![
-        (ControlId::LeftStickX, Shape::Circle { c: l, r: 0.11 }),
-        (ControlId::RightStickX, Shape::Circle { c: r, r: 0.11 }),
+        (ControlId::LeftStickX, Shape::Circle { c: l, r: rad }),
+        (ControlId::RightStickX, Shape::Circle { c: r, r: rad }),
     ]
 }
 
@@ -228,90 +228,137 @@ fn rounded(corners: &[Pos2], rad: f32, steps: usize) -> Vec<Pos2> {
     out
 }
 
+/// DualSense drawing scale: canvas px per millimetre. The real pad is ~160 x 106 mm seen from
+/// above; at this scale it is 320 x 212 px of the 520 x 250 canvas, centred below the shoulder
+/// buttons, leaving the side margins for leader-line callouts.
+const DS_PX_PER_MM: f32 = 2.0;
+/// Canvas y (px) of the top edge (y = 0 mm).
+const DS_TOP_PX: f32 = 36.0;
+
+/// DualSense millimetres (x from the centre line, y down from the top edge) to normalized.
+fn mm(x: f32, y: f32) -> Pos2 {
+    n(
+        (260.0 + x * DS_PX_PER_MM) / 520.0,
+        (DS_TOP_PX + y * DS_PX_PER_MM) / 250.0,
+    )
+}
+
+/// Millimetres to height units.
+fn mmh(v: f32) -> f32 {
+    v * DS_PX_PER_MM / 250.0
+}
+
+fn bez_mm(p: [(f32, f32); 4], steps: usize) -> Vec<Pos2> {
+    let [a, b, c, d] = p.map(|(x, y)| mm(x, y));
+    bezier(a, b, c, d, steps)
+}
+
+/// DualSense D-pad arm: separate button with a pointed inner end (sizes in mm).
+fn ds_arm(c: Pos2, dx: f32, dy: f32) -> Shape {
+    let canon = [
+        (0.0f32, -2.0f32),
+        (2.8, -4.6),
+        (4.4, -10.8),
+        (-4.4, -10.8),
+        (-2.8, -4.6),
+    ];
+    Shape::Poly(
+        canon
+            .iter()
+            .map(|&(x, y)| off(c, mmh(-dy * x - dx * y), mmh(dx * x - dy * y)))
+            .collect(),
+    )
+}
+
 fn dualsense_layout(ds4: bool) -> Layout {
-    // Left half, from the top centre around the left grip to the bottom centre.
+    // Left half, from the top centre around the left grip to the bottom centre (mm).
     let left = [
-        bezier(n(0.5, 0.10), n(0.30, 0.085), n(0.2, 0.09), n(0.15, 0.13), 8),
-        bezier(
-            n(0.15, 0.13),
-            n(0.06, 0.2),
-            n(0.035, 0.45),
-            n(0.07, 0.75),
-            10,
-        ),
-        bezier(
-            n(0.07, 0.75),
-            n(0.08, 0.93),
-            n(0.17, 1.0),
-            n(0.23, 0.93),
-            10,
-        ),
-        bezier(
-            n(0.23, 0.93),
-            n(0.27, 0.86),
-            n(0.38, 0.83),
-            n(0.5, 0.845),
+        bez_mm([(0.0, 1.0), (-20.0, 1.0), (-38.0, 0.0), (-48.0, -1.0)], 8),
+        bez_mm(
+            [(-48.0, -1.0), (-60.0, -2.5), (-72.0, 0.0), (-76.0, 10.0)],
             8,
         ),
+        bez_mm(
+            [(-76.0, 10.0), (-80.0, 22.0), (-81.0, 45.0), (-79.0, 62.0)],
+            10,
+        ),
+        bez_mm(
+            [(-79.0, 62.0), (-77.0, 82.0), (-74.0, 100.0), (-60.0, 105.0)],
+            10,
+        ),
+        bez_mm(
+            [
+                (-60.0, 105.0),
+                (-48.0, 109.0),
+                (-38.0, 100.0),
+                (-36.0, 90.0),
+            ],
+            8,
+        ),
+        bez_mm(
+            [(-36.0, 90.0), (-33.0, 78.0), (-26.0, 66.0), (-14.0, 64.0)],
+            8,
+        ),
+        bez_mm([(-14.0, 64.0), (-8.0, 63.0), (-4.0, 63.0), (0.0, 63.0)], 4),
     ]
     .concat();
     let mut shell = left.clone();
     shell.extend(mirror(&left));
-    // Inner faceplate: dips under the touchpad, wraps up under the shoulders.
+    // Inner (black) faceplate: across the top, around the D-pad and down to the crotch.
     let face_left = [
-        vec![n(0.5, 0.405)],
-        bezier(
-            n(0.42, 0.405),
-            n(0.37, 0.405),
-            n(0.33, 0.16),
-            n(0.16, 0.165),
-            10,
+        vec![mm(0.0, 2.5)],
+        bez_mm(
+            [(-50.0, 2.5), (-62.0, 3.0), (-67.0, 14.0), (-66.0, 28.0)],
+            8,
         ),
-        bezier(
-            n(0.16, 0.165),
-            n(0.10, 0.30),
-            n(0.10, 0.62),
-            n(0.17, 0.78),
-            10,
+        bez_mm(
+            [(-66.0, 28.0), (-65.0, 44.0), (-52.0, 56.0), (-40.0, 68.0)],
+            8,
         ),
-        bezier(
-            n(0.17, 0.78),
-            n(0.21, 0.86),
-            n(0.33, 0.80),
-            n(0.5, 0.815),
-            10,
+        bez_mm(
+            [(-40.0, 68.0), (-34.0, 74.0), (-30.0, 64.0), (-14.0, 61.5)],
+            8,
         ),
+        vec![mm(0.0, 60.5)],
     ]
     .concat();
     let mut faceplate = face_left.clone();
     faceplate.extend(mirror(&face_left));
-    let tp_corners = if ds4 {
-        [n(0.40, 0.12), n(0.60, 0.12), n(0.585, 0.40), n(0.415, 0.40)]
+    let (tw, bw, ty, by) = if ds4 {
+        (26.0, 24.0, 4.0, 30.0)
     } else {
-        [n(0.405, 0.13), n(0.595, 0.13), n(0.58, 0.37), n(0.42, 0.37)]
+        (32.0, 27.0, 3.5, 33.0)
     };
-    let tp = rounded(&tp_corners, 0.025, 4);
-    let face_c = n(388.0 / 520.0, 0.348);
+    let tp_corners = [mm(-tw, ty), mm(tw, ty), mm(bw, by), mm(-bw, by)];
+    let tp = rounded(&tp_corners, mmh(4.0), 4);
     let mut controls = vec![];
-    controls.extend(face_cluster(face_c, 0.12, 0.055));
-    controls.extend(dpad(n(1.0 - 388.0 / 520.0, 0.348)));
-    controls.extend(sticks(n(0.37, 0.68), n(0.63, 0.68)));
-    let ps = Shape::Circle {
-        c: n(0.5, 0.56),
-        r: 0.03,
-    };
-    controls.push((ControlId::Ps, ps));
+    controls.extend(face_cluster(mm(50.0, 27.0), mmh(10.5), mmh(4.6)));
+    let dc = mm(-50.0, 27.0);
+    controls.extend([
+        (ControlId::DpadUp, ds_arm(dc, 0.0, -1.0)),
+        (ControlId::DpadDown, ds_arm(dc, 0.0, 1.0)),
+        (ControlId::DpadLeft, ds_arm(dc, -1.0, 0.0)),
+        (ControlId::DpadRight, ds_arm(dc, 1.0, 0.0)),
+    ]);
+    controls.extend(sticks(mm(-23.5, 50.0), mm(23.5, 50.0), mmh(11.0)));
+    controls.push((
+        ControlId::Ps,
+        Shape::Circle {
+            c: mm(0.0, 46.5),
+            r: mmh(3.6),
+        },
+    ));
     if !ds4 {
         controls.push((
             ControlId::Mute,
             Shape::Circle {
-                c: n(0.5, 0.66),
-                r: 0.022,
+                c: mm(0.0, 56.0),
+                r: mmh(2.6),
             },
         ));
     }
-    // Create / Options lean outwards like the touchpad sides.
-    let create = pill(n(0.345, 0.19), 0.045, 0.016, -20.0);
+    // Create / Options lean outwards beside the touchpad's top corners.
+    let create = pill(mm(-39.5, 9.5), mmh(4.6), mmh(1.8), -18.0);
     let options = vec![
         n(1.0 - create[1].x, create[1].y),
         n(1.0 - create[0].x, create[0].y),
@@ -321,21 +368,26 @@ fn dualsense_layout(ds4: bool) -> Layout {
     controls.push((ControlId::Create, Shape::Poly(create)));
     controls.push((ControlId::Options, Shape::Poly(options)));
     controls.push((ControlId::Touch1X, Shape::Poly(tp.clone())));
-    controls.extend(shoulders(
-        (0.17, 0.31),
-        (0.69, 0.83),
-        (0.055, 0.115),
-        (0.0, 0.05),
-    ));
-    let slit = |x0: f32, x1: f32| [n(x0, tp_corners[0].y + 0.03), n(x1, tp_corners[3].y - 0.03)];
+    let band = |x0: f32, x1: f32, y0: f32, y1: f32| Shape::Rect {
+        min: mm(x0, y0),
+        max: mm(x1, y1),
+    };
+    controls.extend([
+        (ControlId::L1, band(-66.0, -38.0, -6.0, 0.5)),
+        (ControlId::R1, band(38.0, 66.0, -6.0, 0.5)),
+        (ControlId::L2, band(-64.0, -40.0, -17.0, -8.0)),
+        (ControlId::R2, band(40.0, 64.0, -17.0, -8.0)),
+    ]);
+    // Light bar strips along both touchpad sides (one strip on top for the DualShock 4).
+    let slit = |s: f32| [mm(s * (tw + 2.5), ty + 4.0), mm(s * (bw + 2.5), by - 2.0)];
     Layout {
         shell,
         faceplate,
         seams: vec![],
         slits: if ds4 {
-            vec![[n(0.47, 0.095), n(0.53, 0.095)]]
+            vec![[mm(-10.0, 1.8), mm(10.0, 1.8)]]
         } else {
-            vec![slit(0.393, 0.408), slit(0.607, 0.592)]
+            vec![slit(-1.0), slit(1.0)]
         },
         touchpad: Some(tp),
         controls,
@@ -376,7 +428,7 @@ fn offset_stick_layout(pro: bool) -> Layout {
     let mut controls = vec![];
     controls.extend(face_cluster(face_c, 0.12, 0.055));
     controls.extend(dpad(n(0.38, 0.64)));
-    controls.extend(sticks(n(0.26, 0.34), n(0.62, 0.64)));
+    controls.extend(sticks(n(0.26, 0.34), n(0.62, 0.64), 0.11));
     controls.push((
         ControlId::Ps,
         Shape::Circle {
@@ -844,8 +896,8 @@ pub fn paint_blueprint(
                     let v: Vec<Pos2> = pts.iter().map(|&p| to_px(r, p)).collect();
                     ui.painter()
                         .add(EShape::convex_polygon(capsule(&v), fill, stroke));
-                    // Label outside, below the pill.
-                    let below = Pos2::new((v[2].x + v[3].x) * 0.5, (v[2].y + v[3].y) * 0.5 + 8.0);
+                    // Label outside, just above the pill's top end.
+                    let below = Pos2::new((v[0].x + v[1].x) * 0.5, (v[0].y + v[1].y) * 0.5 - 6.0);
                     let t = if *id == ControlId::Create {
                         "CREATE"
                     } else {
@@ -904,32 +956,47 @@ pub fn paint_blueprint(
             callouts.push((ControlId::Touch1X, Pos2::new(0.5, 0.24), 1.0));
         }
     }
-    // Leader-line callouts into the left / right margins.
-    let (mut ln, mut rn) = (0, 0);
-    for (id, c, lvl) in callouts {
-        let left = c.x < 0.5;
-        let slot = if left { &mut ln } else { &mut rn };
-        let y = 0.12 + 0.11 * *slot as f32;
-        *slot += 1;
-        let anchor = to_px(r, c);
-        let edge = Pos2::new(
-            if left { r.min.x + 2.0 } else { r.max.x - 2.0 },
-            r.min.y + y * r.height(),
-        );
-        let elbow = Pos2::new(anchor.x + if left { -14.0 } else { 14.0 }, edge.y);
-        let s = Stroke::new(1.0, amber_alpha(0.7));
-        ui.painter().add(EShape::line(vec![anchor, elbow, edge], s));
-        ui.painter().text(
-            edge + Vec2::new(if left { 2.0 } else { -2.0 }, -7.0),
-            if left {
-                Align2::LEFT_CENTER
+    // Leader-line callouts into the side margins, each label level with its control (pushed
+    // down only to avoid the label above it).
+    let (sx0, sx1) = lay
+        .shell
+        .iter()
+        .fold((f32::MAX, f32::MIN), |(a, b), p| (a.min(p.x), b.max(p.x)));
+    let margin = [to_px(r, n(sx0, 0.0)).x - 6.0, to_px(r, n(sx1, 0.0)).x + 6.0];
+    for left in [true, false] {
+        let mut side: Vec<(ControlId, Pos2, f32)> = callouts
+            .iter()
+            .copied()
+            .filter(|(_, c, _)| (c.x < 0.5) == left)
+            .map(|(id, c, lvl)| (id, to_px(r, c), lvl))
+            .collect();
+        side.sort_by(|a, b| a.1.y.total_cmp(&b.1.y));
+        let mut next_y = r.min.y + 10.0;
+        for (id, anchor, lvl) in side {
+            let y = anchor.y.max(next_y).min(r.max.y - 4.0);
+            next_y = y + 13.0;
+            let (mx, ex) = if left {
+                (margin[0], r.min.x + 2.0)
             } else {
-                Align2::RIGHT_CENTER
-            },
-            format!("{} {:>3.0}%", control_name(id), lvl * 100.0),
-            FontId::monospace(9.0),
-            AMBER_BRIGHT,
-        );
+                (margin[1], r.max.x - 2.0)
+            };
+            let s = Stroke::new(1.0, amber_alpha(0.7));
+            ui.painter().add(EShape::line(
+                vec![anchor, Pos2::new(mx, y), Pos2::new(ex, y)],
+                s,
+            ));
+            ui.painter().text(
+                Pos2::new(ex + if left { 2.0 } else { -2.0 }, y - 7.0),
+                if left {
+                    Align2::LEFT_CENTER
+                } else {
+                    Align2::RIGHT_CENTER
+                },
+                format!("{} {:>3.0}%", control_name(id), lvl * 100.0),
+                FontId::monospace(9.0),
+                AMBER_BRIGHT,
+            );
+        }
     }
     if resp.clicked() {
         if let Some(p) = resp.interact_pointer_pos() {
@@ -947,17 +1014,6 @@ mod tests {
     fn hit(kind: ControllerKind, x: f32, y: f32) -> Option<ControlId> {
         hit_test_control(kind, RECT(), Pos2::new(x, y))
     }
-    fn center_px(kind: ControllerKind, id: ControlId) -> Pos2 {
-        let c = layout(kind)
-            .controls
-            .iter()
-            .find(|(i, _)| *i == id)
-            .unwrap()
-            .1
-            .center();
-        to_px(fit_rect(RECT()), c)
-    }
-
     #[test]
     fn dualsense_blueprint_hit_test_selects_touchpad_and_face_buttons() {
         let rect = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(520.0, 250.0));
@@ -966,7 +1022,7 @@ mod tests {
             Some(ControlId::Touch1X)
         );
         assert_eq!(
-            hit_test_control(ControllerKind::DualSense, rect, Pos2::new(388.0, 117.0)),
+            hit_test_control(ControllerKind::DualSense, rect, Pos2::new(360.0, 111.0)),
             Some(ControlId::Cross)
         );
     }
@@ -992,28 +1048,52 @@ mod tests {
     #[test]
     fn dualsense_face_buttons_dpad_sticks_and_shoulders() {
         let k = ControllerKind::DualSense;
-        assert_eq!(hit(k, 388.0, 57.0), Some(ControlId::Triangle));
-        assert_eq!(hit(k, 388.0 + 30.0, 87.0), Some(ControlId::Circle));
-        assert_eq!(hit(k, 388.0 - 30.0, 87.0), Some(ControlId::Square));
-        let d = center_px(k, ControlId::DpadUp);
-        assert_eq!(hit(k, d.x, d.y), Some(ControlId::DpadUp));
-        assert_eq!(hit(k, 132.0, 87.0 + 18.0), Some(ControlId::DpadDown));
-        assert_eq!(hit(k, 132.0 - 18.0, 87.0), Some(ControlId::DpadLeft));
-        assert_eq!(hit(k, 132.0 + 18.0, 87.0), Some(ControlId::DpadRight));
-        assert_eq!(
-            hit(k, 0.37 * 520.0, 0.70 * 250.0),
-            Some(ControlId::LeftStickX)
-        );
-        assert_eq!(
-            hit(k, 0.63 * 520.0, 0.70 * 250.0),
-            Some(ControlId::RightStickX)
-        );
-        assert_eq!(hit(k, 0.24 * 520.0, 0.085 * 250.0), Some(ControlId::L1));
-        assert_eq!(hit(k, 0.24 * 520.0, 0.025 * 250.0), Some(ControlId::L2));
-        assert_eq!(hit(k, 0.76 * 520.0, 0.085 * 250.0), Some(ControlId::R1));
-        assert_eq!(hit(k, 0.76 * 520.0, 0.025 * 250.0), Some(ControlId::R2));
-        assert_eq!(hit(k, 0.5 * 520.0, 0.56 * 250.0), Some(ControlId::Ps));
-        assert_eq!(hit(k, 0.5 * 520.0, 0.66 * 250.0), Some(ControlId::Mute));
+        // Canvas px of a DualSense point given in mm (x from centre, y from the top edge).
+        let ds = |x: f32, y: f32| hit(k, 260.0 + 2.0 * x, 36.0 + 2.0 * y);
+        assert_eq!(ds(50.0, 16.5), Some(ControlId::Triangle));
+        assert_eq!(ds(60.5, 27.0), Some(ControlId::Circle));
+        assert_eq!(ds(39.5, 27.0), Some(ControlId::Square));
+        assert_eq!(ds(50.0, 37.5), Some(ControlId::Cross));
+        assert_eq!(ds(-50.0, 20.0), Some(ControlId::DpadUp));
+        assert_eq!(ds(-50.0, 34.0), Some(ControlId::DpadDown));
+        assert_eq!(ds(-57.0, 27.0), Some(ControlId::DpadLeft));
+        assert_eq!(ds(-43.0, 27.0), Some(ControlId::DpadRight));
+        assert_eq!(ds(-50.0, 27.0), None, "gap between the D-pad arms");
+        assert_eq!(ds(-23.5, 50.0), Some(ControlId::LeftStickX));
+        assert_eq!(ds(23.5, 50.0), Some(ControlId::RightStickX));
+        assert_eq!(ds(-52.0, -3.0), Some(ControlId::L1));
+        assert_eq!(ds(-52.0, -12.0), Some(ControlId::L2));
+        assert_eq!(ds(52.0, -3.0), Some(ControlId::R1));
+        assert_eq!(ds(52.0, -12.0), Some(ControlId::R2));
+        assert_eq!(ds(0.0, 46.5), Some(ControlId::Ps));
+        assert_eq!(ds(0.0, 56.0), Some(ControlId::Mute));
+        assert_eq!(ds(0.0, 18.0), Some(ControlId::Touch1X));
+        assert_eq!(ds(-39.5, 9.5), Some(ControlId::Create));
+        assert_eq!(ds(39.5, 9.5), Some(ControlId::Options));
+    }
+
+    #[test]
+    fn dualsense_has_real_proportions() {
+        let shell = layout(ControllerKind::DualSense).shell;
+        let px = |p: &Pos2| (p.x * 520.0, p.y * 250.0);
+        let (minx, maxx) = shell
+            .iter()
+            .map(px)
+            .fold((f32::MAX, f32::MIN), |a, p| (a.0.min(p.0), a.1.max(p.0)));
+        let (miny, maxy) = shell
+            .iter()
+            .map(px)
+            .fold((f32::MAX, f32::MIN), |a, p| (a.0.min(p.1), a.1.max(p.1)));
+        // ~160 x 106 mm at 2 px/mm.
+        let (w, h) = ((maxx - minx) / 2.0, (maxy - miny) / 2.0);
+        assert!((w - 160.0).abs() < 4.0, "width {w} mm");
+        assert!((h - 107.0).abs() < 4.0, "height {h} mm");
+        // Touchpad spans ~40% of the width.
+        let tp = layout(ControllerKind::DualSense).touchpad.unwrap();
+        let (a, b) = tp
+            .iter()
+            .fold((f32::MAX, f32::MIN), |a, p| (a.0.min(p.x), a.1.max(p.x)));
+        assert!(((b - a) * 520.0 / 2.0 - 64.0).abs() < 3.0);
     }
 
     #[test]
@@ -1049,7 +1129,7 @@ mod tests {
         let got = hit_test_control(
             ControllerKind::DualSense,
             rect,
-            Pos2::new(260.0 + 388.0, 117.0),
+            Pos2::new(260.0 + 360.0, 111.0),
         );
         assert_eq!(got, Some(ControlId::Cross));
         assert_eq!(
