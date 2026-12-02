@@ -86,7 +86,7 @@ pub fn status_badge(s: &ControllerSnapshot, focus: bool) -> String {
         "{kind} {conn} {}Hz {}%{}",
         s.poll_hz,
         s.battery_pct,
-        if focus { " Haptic Focus" } else { "" }
+        if focus { " Focus" } else { "" }
     )
 }
 
@@ -242,6 +242,13 @@ pub fn header(
                             .color(TEXT)
                             .size(10.0),
                     );
+                    if let Some(dev) = &st.current_output_device {
+                        ui.label(
+                            RichText::new(format!("AUDIO OUT {dev}"))
+                                .color(TEXT)
+                                .size(10.0),
+                        );
+                    }
                 });
                 ui.horizontal(|ui| {
                     // Controller selector + status + focus
@@ -354,17 +361,18 @@ fn audio_midi_popover(ui: &mut Ui, st: &UiViewState, out: &mut Vec<UiAction>) {
             }
         });
         caption(ui, "MIDI out");
-        let cur = st.current_midi_out.clone().unwrap_or_else(|| "None".into());
+        let cur = st
+            .current_midi_out
+            .as_deref()
+            .unwrap_or(crate::state::NO_MIDI_LABEL);
         egui::ComboBox::from_id_salt("midi_dev")
             .selected_text(cur)
             .show_ui(ui, |ui| {
-                for d in &st.midi_outputs {
-                    if ui
-                        .selectable_label(st.current_midi_out.as_ref() == Some(d), d)
-                        .clicked()
-                    {
+                let none = std::iter::once(crate::state::NO_MIDI_LABEL);
+                for d in none.chain(st.midi_outputs.iter().map(String::as_str)) {
+                    if ui.selectable_label(cur == d, d).clicked() {
                         out.push(UiAction::OpenAudioSettings(AudioSettingsChange {
-                            midi_out: Some(d.clone()),
+                            midi_out: Some(d.to_string()),
                             ..Default::default()
                         }));
                     }
@@ -1135,6 +1143,6 @@ mod tests {
         s.kind = ControllerKind::DualSense;
         s.battery_pct = 87;
         s.poll_hz = 250;
-        assert_eq!(status_badge(&s, true), "DS5 USB 250Hz 87% Haptic Focus");
+        assert_eq!(status_badge(&s, true), "DS5 USB 250Hz 87% Focus");
     }
 }

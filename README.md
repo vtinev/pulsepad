@@ -124,7 +124,11 @@ the (smoothed) value changes by at least one 7-bit step (pitch bend: 0.002):
 | Filter cutoff | CC 74 | Delay feedback | CC 18 |
 | Delay time | CC 19 | Sampler start / pitch | CC 20 / CC 21 |
 
-CC values are the modulation value clamped to 0..1 (Pan: -1..1 mapped to 0..127). Pads send
+CC values are the modulation value clamped to 0..1, with these exceptions. Pan, filter cutoff
+and filter resonance map -1..1 to 0..127 and rest at 64. Volume rests at 100, so letting go of a
+control never mutes the receiving synth. After a panic or preset change, every CC sent so far is
+sent again. The Windows built-in synth is never selected automatically, because it would play
+its own notes on top of PulsePad. Choose "none" under Audio/MIDI to turn MIDI off. Pads send
 note on / off; the Options + Create chord and the UI Panic button send note-offs and CC123.
 Not produced: 14-bit CCs, channel pressure, CLAP note expressions.
 

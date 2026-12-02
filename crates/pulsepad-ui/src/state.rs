@@ -109,6 +109,9 @@ pub enum ParamChange {
     },
 }
 
+/// MIDI output label meaning "send MIDI nowhere".
+pub const NO_MIDI_LABEL: &str = "none";
+
 /// Standalone audio/MIDI device edits (`None` = unchanged).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AudioSettingsChange {

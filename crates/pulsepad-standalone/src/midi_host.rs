@@ -10,7 +10,7 @@ pub const VIRTUAL_PORT_NAME: &str = "PulsePad Out";
 /// Entry shown in the UI for the virtual port.
 pub const VIRTUAL_PORT_LABEL: &str = "PulsePad Out (virtual)";
 /// Label used when no MIDI output is open.
-pub const NO_MIDI_LABEL: &str = "none";
+pub use pulsepad_ui::state::NO_MIDI_LABEL;
 
 /// A wire message ready for a queue (`Copy`, no heap): up to 3 bytes plus the real length.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -144,15 +144,21 @@ pub trait MidiBackend {
     fn sink_factory(&self, label: &str) -> SinkFactory;
 }
 
+/// Windows' built-in synth plays notes itself on top of PulsePad's own sound, so it is only used
+/// when the user picks it.
+fn is_builtin_synth(name: &str) -> bool {
+    name.contains("GS Wavetable")
+}
+
 /// Pure selection logic: index of the requested label, else the first choice (the virtual port
-/// when available), else `None` when there are no outputs at all.
+/// when available) that is not the Windows built-in synth, else `None`.
 pub fn select_midi_port(choices: &[String], requested: Option<&str>) -> Option<usize> {
     if choices.is_empty() {
         return None;
     }
     requested
         .and_then(|r| choices.iter().position(|c| c == r))
-        .or(Some(0))
+        .or_else(|| choices.iter().position(|c| !is_builtin_synth(c)))
 }
 
 /// Compose the UI list: virtual port (Linux/macOS only) followed by hardware ports.
@@ -446,6 +452,11 @@ mod tests {
         assert_eq!(select_midi_port(&list, Some("gone")), Some(0));
         assert_eq!(select_midi_port(&list, None), Some(0));
         assert_eq!(select_midi_port(&[], Some("x")), None);
+        let gs = "Microsoft GS Wavetable Synth".to_string();
+        let win = vec![gs.clone(), "loopMIDI".to_string()];
+        assert_eq!(select_midi_port(&win, None), Some(1));
+        assert_eq!(select_midi_port(&win[..1], None), None);
+        assert_eq!(select_midi_port(&win, Some(&gs)), Some(0));
         let win = compose_port_list(&["loopMIDI".into()], false);
         assert_eq!(win, vec!["loopMIDI"]);
     }

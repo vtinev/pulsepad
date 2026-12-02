@@ -326,7 +326,7 @@ impl HostApp {
 
     fn audio_settings(&mut self, change: AudioSettingsChange) {
         if let Some(label) = change.midi_out {
-            self.set_midi_out(Some(label));
+            self.set_midi_out((label != NO_MIDI_LABEL).then_some(label));
         }
         if change.output_device.is_some() || change.buffer_size.is_some() {
             let mut cfg = self.audio.config().clone();
@@ -688,6 +688,18 @@ mod tests {
     }
 
     #[test]
+    fn choosing_none_turns_midi_off() {
+        let mut r = rig("midi-none", pressed(&[]));
+        r.app
+            .handle_action(UiAction::OpenAudioSettings(AudioSettingsChange {
+                midi_out: Some(NO_MIDI_LABEL.into()),
+                ..Default::default()
+            }));
+        assert_eq!(r.app.tick().current_midi_out, None);
+        let _ = std::fs::remove_dir_all(&r.dir);
+    }
+
+    #[test]
     fn audio_settings_restart_stream_and_switch_midi_port() {
         let mut r = rig("settings", pressed(&[ControlId::Cross]));
         r.app
@@ -707,10 +719,12 @@ mod tests {
             (v.buffer_size, v.current_midi_out.as_deref()),
             (256, Some("Fake B"))
         );
-        // New engine keeps working after the restart and still feeds MIDI.
-        r.log.lock().unwrap().clear();
+        // Only the restarted engine has rendered, so the held pad's note must come from it.
         render_blocks(&r, 40);
-        wait_for("midi after restart", || !r.log.lock().unwrap().is_empty());
+        wait_for("note from the restarted engine", || {
+            let g = r.log.lock().unwrap();
+            g.iter().any(|m| m[0] & 0xF0 == 0x90)
+        });
         let _ = std::fs::remove_dir_all(&r.dir);
     }
 

@@ -111,9 +111,11 @@ const PAD_BUTTONS: [ControlId; PAD_COUNT] = [
 const SMOOTH_TAU_S: f32 = 0.005;
 
 /// Fixed MIDI mapping of every mod-matrix target (all on channel 1, zero-alloc, emitted only
-/// when the 7-bit quantised value changes). Bipolar `Pan` is centred (-1..1 -> 0..127, rest =
-/// 64); every other CC target sends the modulation value clamped to 0..1. `Pitch` is sent as
-/// a pitch-bend (-1..1, centre = no bend). `None` has no output.
+/// when the 7-bit quantised value changes). `Pan`, `FilterCutoff` and `FilterResonance` are
+/// centred (-1..1 -> 0..127, rest = 64). `Volume` rests at 100, the General MIDI default, so
+/// that letting go of a control never mutes the receiver (1 -> 127, -1 -> 0). Every other CC
+/// target sends the modulation value clamped to 0..1. `Pitch` is sent as a pitch-bend (-1..1,
+/// centre = no bend). `None` has no output.
 ///
 /// | target          | message      |
 /// |-----------------|--------------|
@@ -165,11 +167,16 @@ const MIDI_TARGETS: [ModTarget; 13] = [
     ModTarget::Pan,
 ];
 
+/// CC 7 value at rest (General MIDI default channel volume).
+const VOLUME_REST: f32 = 100.0 / 127.0;
+
 /// Wire value (0..1 for CCs, -1..1 for bend) of a modulation value `v` for `t`.
 fn midi_wire_value(t: ModTarget, v: f32) -> f32 {
     match t {
         ModTarget::Pitch => v,
-        ModTarget::Pan => v * 0.5 + 0.5,
+        ModTarget::Pan | ModTarget::FilterCutoff | ModTarget::FilterResonance => v * 0.5 + 0.5,
+        ModTarget::Volume if v >= 0.0 => VOLUME_REST + v * (1.0 - VOLUME_REST),
+        ModTarget::Volume => VOLUME_REST * (1.0 + v),
         _ => v.clamp(0.0, 1.0),
     }
 }
@@ -212,6 +219,10 @@ pub struct ControlRouter {
     smoothed: [f32; 32],
     /// Last emitted wire value per mod target index (initialised to the rest value).
     last_sent: [f32; 32],
+    /// Bitmask of targets that were ever sent.
+    touched: u32,
+    /// Bitmask of targets to send again even if unchanged (after panic / preset change).
+    resync: u32,
 }
 
 impl Default for ControlRouter {
@@ -275,6 +286,8 @@ impl ControlRouter {
                 }
                 l
             },
+            touched: 0,
+            resync: 0,
         }
     }
 
@@ -303,6 +316,7 @@ impl ControlRouter {
     /// Emit NoteOff for every active note, then `AllNotesOff`; one slot is kept
     /// for the latter. State is cleared once `AllNotesOff` is emitted.
     fn flush_all(&mut self, out: &mut Out) {
+        self.resync = self.touched;
         for note in 0..128u8 {
             if self.is_active(note) && out.has_room_beyond_reserve() {
                 out.push(MidiEvent::NoteOff { ch: CH, note });
@@ -519,7 +533,8 @@ impl ControlRouter {
             } else {
                 q7(v) != q7(self.last_sent[i])
             };
-            if !changed || !out.has_room_beyond_reserve() {
+            let bit = 1u32 << i;
+            if !(changed || self.resync & bit != 0) || !out.has_room_beyond_reserve() {
                 continue;
             }
             let ev = match mod_target_cc(t) {
@@ -532,6 +547,8 @@ impl ControlRouter {
             };
             if out.push(ev) {
                 self.last_sent[i] = v;
+                self.touched |= bit;
+                self.resync &= !bit;
             }
         }
 
@@ -650,6 +667,65 @@ mod tests {
                 "CC{cc} missing in {got:?}"
             );
         }
+    }
+
+    /// Regression: releasing L2 on preset 06 sent CC7 = 0, which muted the receiving synth for
+    /// good (preset changes never restored it).
+    #[test]
+    fn releasing_a_trigger_mapped_to_volume_never_mutes_the_receiving_synth() {
+        let presets = crate::presets::factory_presets();
+        let mut r = ControlRouter::new();
+        let mut b = buf();
+        let mut pull = snap();
+        pull.l2 = 1.0;
+        let mut volumes = Vec::new();
+        for s in [&pull, &snap()] {
+            for _ in 0..200 {
+                let f = r.process(s, &presets[5], 0.0026, &mut b);
+                volumes.extend(b[..f.midi_count].iter().filter_map(|e| match e {
+                    MidiEvent::ControlChange { cc: 7, value, .. } => Some(q7(*value)),
+                    _ => None,
+                }));
+            }
+        }
+        assert!(
+            volumes.iter().any(|v| *v > 100),
+            "swell reaches MIDI: {volumes:?}"
+        );
+        assert!(
+            volumes.iter().all(|v| *v >= 100),
+            "never below rest: {volumes:?}"
+        );
+        assert_eq!(volumes.last().copied(), Some(100), "returns to rest");
+    }
+
+    #[test]
+    fn panic_resends_the_rest_value_of_every_touched_controller() {
+        let preset = crate::presets::factory_presets()[5].clone();
+        let mut r = ControlRouter::new();
+        let mut b = buf();
+        let mut pull = snap();
+        pull.l2 = 1.0;
+        for s in [&pull, &snap()] {
+            for _ in 0..200 {
+                r.process(s, &preset, 0.0026, &mut b);
+            }
+        }
+        r.release_all(&mut b);
+        let f = r.process(&snap(), &preset, 0.0026, &mut b);
+        let sent = &b[..f.midi_count];
+        assert!(
+            sent.iter().any(|e| matches!(e,
+                MidiEvent::ControlChange { cc: 7, value, .. } if q7(*value) == 100)),
+            "{sent:?}"
+        );
+        assert!(
+            !sent
+                .iter()
+                .any(|e| matches!(e, MidiEvent::ControlChange { cc: 17, .. })),
+            "untouched controllers stay quiet"
+        );
+        assert_eq!(r.process(&snap(), &preset, 0.0026, &mut b).midi_count, 0);
     }
 
     #[test]
