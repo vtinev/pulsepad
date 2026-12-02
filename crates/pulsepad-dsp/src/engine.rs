@@ -397,6 +397,10 @@ impl AudioEngine {
         let muted = self.preset.mute_internal_audio;
         let dsp_on = !muted || self.fade_left > 0;
 
+        // Modulated sample start, needed by this block's triggers.
+        let sampler_start = finite_or(self.preset.sampler.start, 0.0)
+            + 0.5 * frame.mod_value(ModTarget::SamplerStart);
+
         // Pad edges -> synth notes / sampler triggers / haptic hits.
         let now = self.router.sounding_pads();
         let (started, stopped) = (now & !self.prev_pads, self.prev_pads & !now);
@@ -425,7 +429,7 @@ impl AudioEngine {
                         self.synth_notes[i] = set;
                     }
                     if role != PadRole::Synth {
-                        self.sampler.trigger(i, vel);
+                        self.sampler.trigger(i, vel, sampler_start);
                     }
                 }
             }
@@ -482,7 +486,7 @@ impl AudioEngine {
         };
         let sampler_p = SamplerParams {
             sample_path: None,
-            start: finite_or(p.sampler.start, 0.0) + 0.5 * mv(ModTarget::SamplerStart),
+            start: sampler_start,
             pitch_semitones: finite_or(p.sampler.pitch_semitones, 0.0)
                 + 12.0 * mv(ModTarget::SamplerPitch)
                 + 12.0 * mv(ModTarget::Pitch),

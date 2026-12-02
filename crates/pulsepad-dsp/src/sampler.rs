@@ -317,9 +317,17 @@ pub struct SampleBank {
     pads: [SampleBuffer; PAD_COUNT],
     voices: [SVoice; SAMPLE_VOICES],
     counter: u64,
-    start: f32,
     fading: bool,
     fade_gain: f32,
+}
+
+/// Sample start fraction made safe: NaN/inf become 0, then clamp to `0..=0.99`.
+fn sanitize_start(start: f32) -> f32 {
+    if start.is_finite() {
+        start.clamp(0.0, 0.99)
+    } else {
+        0.0
+    }
 }
 
 impl SampleBank {
@@ -339,7 +347,6 @@ impl SampleBank {
                 age: 0,
             }; SAMPLE_VOICES],
             counter: 0,
-            start: 0.0,
             fading: false,
             fade_gain: 1.0,
         }
@@ -378,8 +385,9 @@ impl SampleBank {
         self.voices.iter().filter(|v| v.active).count()
     }
 
+    /// Start a voice at `start` (fraction of the sample, see `SamplerParams::start`).
     /// Voices read pads by index (no `Arc` clone/drop on the audio thread).
-    pub fn trigger(&mut self, pad: usize, vel: f32) {
+    pub fn trigger(&mut self, pad: usize, vel: f32, start: f32) {
         if self.fading || pad >= PAD_COUNT || self.pads[pad].frames() == 0 {
             return;
         }
@@ -403,19 +411,13 @@ impl SampleBank {
         self.voices[idx] = SVoice {
             active: true,
             pad,
-            pos: (self.start as f64 * frames as f64).floor(),
+            pos: (sanitize_start(start) as f64 * frames as f64).floor(),
             gain: vel,
             age: self.counter,
         };
     }
 
     pub fn next_stereo(&mut self, params: &SamplerParams) -> (f32, f32) {
-        let start = if params.start.is_finite() {
-            params.start.clamp(0.0, 0.99)
-        } else {
-            0.0
-        };
-        self.start = start;
         let semis = if params.pitch_semitones.is_finite() {
             params.pitch_semitones.clamp(-48.0, 48.0)
         } else {
@@ -665,7 +667,7 @@ mod tests {
         let kit = generate_factory_kit(48_000);
         let old = bank.swap_pad(0, kit[0].clone());
         assert_eq!(old.frames(), 0);
-        bank.trigger(0, 1.0);
+        bank.trigger(0, 1.0, 0.0);
         let mut peak = 0.0f32;
         for _ in 0..4800 {
             let (l, r) = bank.next_stereo(&params);
@@ -674,11 +676,11 @@ mod tests {
         }
         assert!(peak > 0.05);
         // out-of-range pad is ignored; swap of invalid pad hands the buffer back
-        bank.trigger(99, 1.0);
+        bank.trigger(99, 1.0, 0.0);
         let back = bank.swap_pad(99, kit[1].clone());
         assert_eq!(back.name, kit[1].name);
         // swap while playing is safe
-        bank.trigger(0, 1.0);
+        bank.trigger(0, 1.0, 0.0);
         bank.next_stereo(&params);
         let _ = bank.swap_pad(0, kit[2].clone());
         for _ in 0..100 {
@@ -695,12 +697,12 @@ mod tests {
             bank.swap_pad(i, b);
         }
         let p = SamplerParams::default();
-        bank.trigger(7, 1.0); // smooth sub drop
+        bank.trigger(7, 1.0, 0.0); // smooth sub drop
         for _ in 0..2000 {
             bank.next_stereo(&p);
         }
         bank.silence();
-        bank.trigger(0, 1.0); // ignored while fading
+        bank.trigger(0, 1.0, 0.0); // ignored while fading
         let mut prev = bank.next_stereo(&p).0;
         let mut max_jump = 0.0f32;
         for _ in 0..400 {
@@ -711,7 +713,7 @@ mod tests {
         assert!(max_jump < 0.1, "click {max_jump}");
         assert_eq!(bank.active_voices(), 0);
         assert_eq!(bank.next_stereo(&p), (0.0, 0.0));
-        bank.trigger(0, 1.0);
+        bank.trigger(0, 1.0, 0.0);
         assert_eq!(bank.active_voices(), 1);
     }
 }
