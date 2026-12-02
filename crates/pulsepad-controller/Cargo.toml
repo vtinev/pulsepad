@@ -7,3 +7,12 @@ license.workspace = true
 [dependencies]
 pulsepad-core = { path = "../pulsepad-core" }
 crc32fast = "1"
+triple_buffer = "9"
+hidapi = { version = "2.6.7", default-features = false, features = ["linux-static-hidraw"], optional = true }
+gilrs = { version = "0.11.2", optional = true }
+
+[features]
+default = ["hid", "gilrs"]
+hid = ["dep:hidapi"]
+gilrs = ["dep:gilrs"]
+test-util = []
