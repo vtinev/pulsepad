@@ -6,6 +6,11 @@ use std::sync::Arc;
 
 pub const MAX_WAV_BYTES: u64 = 10 * 1024 * 1024;
 const SAMPLE_VOICES: usize = 8;
+/// Accepted source sample-rate range (a corrupt header rate must not drive resampling).
+pub const MIN_WAV_RATE: u32 = 8_000;
+pub const MAX_WAV_RATE: u32 = 384_000;
+/// Cap on decoded output size (f32 values, i.e. frames * channels) after resampling.
+pub const MAX_OUT_SAMPLES: u64 = 32 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct SampleBuffer {
@@ -105,8 +110,26 @@ pub fn load_wav_from_bytes(
             spec.channels
         )));
     }
-    if spec.sample_rate == 0 {
-        return Err(SampleLoadError::UnsupportedFormat("sample rate 0".into()));
+    if !(MIN_WAV_RATE..=MAX_WAV_RATE).contains(&spec.sample_rate) {
+        return Err(SampleLoadError::UnsupportedFormat(format!(
+            "sample rate {} Hz outside {MIN_WAV_RATE}..={MAX_WAV_RATE}",
+            spec.sample_rate
+        )));
+    }
+    let total = reader.len() as u64;
+    if total / spec.channels as u64 == 0 {
+        return Err(SampleLoadError::UnsupportedFormat("empty".into()));
+    }
+    // Checked BEFORE any allocation: resampled size from the header's frame count.
+    let out_samples = (total / spec.channels as u64)
+        .saturating_mul(target_sr as u64)
+        .saturating_div(spec.sample_rate as u64)
+        .saturating_mul(spec.channels as u64);
+    if out_samples > MAX_OUT_SAMPLES {
+        return Err(SampleLoadError::TooLarge {
+            bytes: out_samples.saturating_mul(4),
+            max_bytes: MAX_OUT_SAMPLES * 4,
+        });
     }
     let samples: Vec<f32> = match (spec.sample_format, spec.bits_per_sample) {
         (hound::SampleFormat::Int, 16) => reader
@@ -136,6 +159,9 @@ pub fn load_wav_from_bytes(
         })
         .collect();
     let ch = spec.channels as usize;
+    if samples.len() / ch == 0 {
+        return Err(SampleLoadError::UnsupportedFormat("empty".into()));
+    }
     let data = if spec.sample_rate == target_sr {
         samples
     } else {
@@ -461,6 +487,65 @@ mod tests {
             }
         }
         w.finalize().unwrap();
+    }
+
+    fn wav_bytes(sr: u32, frames: usize, channels: u16) -> Vec<u8> {
+        let spec = hound::WavSpec {
+            channels,
+            sample_rate: sr,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut c = std::io::Cursor::new(Vec::new());
+        {
+            let mut w = hound::WavWriter::new(&mut c, spec).unwrap();
+            for i in 0..frames * channels as usize {
+                w.write_sample((i % 100) as i16).unwrap();
+            }
+            w.finalize().unwrap();
+        }
+        c.into_inner()
+    }
+
+    #[test]
+    fn corrupt_header_rates_empty_and_huge_output_are_rejected_before_allocating() {
+        for sr in [1u32, 7_999, 384_001] {
+            let b = wav_bytes(sr, 1000, 1);
+            assert!(matches!(
+                load_wav_from_bytes(&b, 48_000, "x"),
+                Err(SampleLoadError::UnsupportedFormat(_))
+            ), "rate {sr}");
+            let p = tmp(&format!("rate{sr}.wav"));
+            std::fs::write(&p, &b).unwrap();
+            assert!(load_wav_for_host(&p, 48_000).is_err());
+        }
+        assert!(load_wav_from_bytes(&wav_bytes(8_000, 1000, 1), 48_000, "x").is_ok());
+        assert!(load_wav_from_bytes(&wav_bytes(384_000, 1000, 1), 48_000, "x").is_ok());
+        // zero frames
+        let e = wav_bytes(44_100, 0, 1);
+        assert!(matches!(
+            load_wav_from_bytes(&e, 48_000, "x"),
+            Err(SampleLoadError::UnsupportedFormat(m)) if m == "empty"
+        ));
+        let p = tmp("empty.wav");
+        std::fs::write(&p, &e).unwrap();
+        assert!(matches!(
+            load_wav_for_host(&p, 48_000),
+            Err(SampleLoadError::UnsupportedFormat(_))
+        ));
+        // ~5M mono frames at 8 kHz to a 384 kHz target = 240M samples > cap
+        let big = wav_bytes(8_000, 5_000_000, 1);
+        assert!(big.len() as u64 <= MAX_WAV_BYTES);
+        assert!(matches!(
+            load_wav_from_bytes(&big, 384_000, "x"),
+            Err(SampleLoadError::TooLarge { .. })
+        ));
+        let p = tmp("big.wav");
+        std::fs::write(&p, &big).unwrap();
+        assert!(matches!(
+            load_wav_for_host(&p, 384_000),
+            Err(SampleLoadError::TooLarge { .. })
+        ));
     }
 
     fn tmp(name: &str) -> std::path::PathBuf {
