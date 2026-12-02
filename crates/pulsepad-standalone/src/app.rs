@@ -1,0 +1,688 @@
+//! OS-independent application core: owns the audio host, MIDI worker, controller clients and
+//! preset state, turns [`UiAction`]s into engine commands and publishes a [`UiViewState`].
+//! Everything here is driven through traits ([`AudioBackend`], [`MidiBackend`]) so the whole
+//! bridge is testable without devices.
+use crate::audio_host::{
+    build_engine, AudioBackend, AudioConfig, AudioHost, EngineHandles, Meters,
+};
+use crate::bridge::apply_param;
+use crate::midi_host::{select_midi_port, MidiBackend, NO_MIDI_LABEL};
+use crate::wav_loader::WavLoader;
+use crate::worker::{MidiStatus, WorkerHandle};
+use pulsepad_controller::{ControllerHub, HubClient};
+use pulsepad_core::{Preset, PAD_COUNT};
+use pulsepad_dsp::{factory_presets, EngineCommand, EngineTelemetry, PresetStore};
+use pulsepad_ui::{AudioSettingsChange, ControllerEntry, UiAction, UiViewState};
+use rtrb::{Consumer, Producer, RingBuffer};
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+const UI_FFT_RING: usize = 32_768;
+
+/// `<data_dir>/pulsepad/presets`.
+pub fn default_preset_dir() -> PathBuf {
+    dirs::data_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("pulsepad")
+        .join("presets")
+}
+
+pub struct HostApp {
+    hub: Arc<ControllerHub>,
+    ui_client: HubClient,
+    audio: AudioHost,
+    midi: Box<dyn MidiBackend>,
+    worker: WorkerHandle,
+    midi_status: MidiStatus,
+    cmd_tx: Option<Producer<EngineCommand>>,
+    telemetry_rx: Option<Consumer<EngineTelemetry>>,
+    meters: Option<Arc<Meters>>,
+    sample_rate: u32,
+    pending: VecDeque<EngineCommand>,
+    presets: Vec<Preset>,
+    preset_index: usize,
+    preset: Preset,
+    preset_dirty: bool,
+    preset_dir: PathBuf,
+    quantize_latch: bool,
+    loader: WavLoader,
+    pad_paths: Vec<(usize, PathBuf)>,
+    audio_devices: Vec<String>,
+    midi_ports: Vec<String>,
+    current_midi: Option<String>,
+    selected_controller: Option<String>,
+    last_telemetry: EngineTelemetry,
+    forwarded_output: Option<pulsepad_core::OutputCommand>,
+    peak: (f32, f32),
+    status: String,
+    view: UiViewState,
+}
+
+impl HostApp {
+    /// Build the app and start audio + MIDI. Failures to open devices are not fatal: they are
+    /// reported in [`Self::status`] and the user can pick another device in the UI.
+    /// The returned consumer is the long-lived FFT ring for `PulsePadUi::new`.
+    pub fn new(
+        hub: Arc<ControllerHub>,
+        backend: Box<dyn AudioBackend>,
+        midi: Box<dyn MidiBackend>,
+        preset_dir: PathBuf,
+    ) -> (Self, Consumer<f32>) {
+        let (fft_out, fft_rx) = RingBuffer::<f32>::new(UI_FFT_RING);
+        let midi_status = MidiStatus::default();
+        let worker = WorkerHandle::spawn(fft_out, midi_status.clone());
+        let mut presets = factory_presets();
+        presets.extend(PresetStore::load_user_presets(&preset_dir));
+        let preset = presets.first().cloned().unwrap_or_default();
+        let ui_client = hub.subscribe();
+        let mut app = Self {
+            hub,
+            ui_client,
+            audio: AudioHost::new(backend, AudioConfig::default()),
+            midi,
+            worker,
+            midi_status,
+            cmd_tx: None,
+            telemetry_rx: None,
+            meters: None,
+            sample_rate: crate::audio_host::PREFERRED_SAMPLE_RATE,
+            pending: VecDeque::new(),
+            presets,
+            preset_index: 0,
+            preset,
+            preset_dirty: false,
+            preset_dir,
+            quantize_latch: false,
+            loader: WavLoader::default(),
+            pad_paths: Vec::new(),
+            audio_devices: Vec::new(),
+            midi_ports: Vec::new(),
+            current_midi: None,
+            selected_controller: None,
+            last_telemetry: EngineTelemetry::default(),
+            forwarded_output: None,
+            peak: (0.0, 0.0),
+            status: String::new(),
+            view: UiViewState::default(),
+        };
+        if let Err(e) = app.open_audio() {
+            app.status = format!("audio: {e}");
+        }
+        app.refresh_devices();
+        let first = select_midi_port(&app.midi_ports, None).map(|i| app.midi_ports[i].clone());
+        app.set_midi_out(first);
+        (app, fft_rx)
+    }
+
+    pub fn status(&self) -> &str {
+        &self.status
+    }
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+    pub fn view(&self) -> &UiViewState {
+        &self.view
+    }
+    pub fn loaded_pads(&self) -> &[(usize, PathBuf)] {
+        &self.pad_paths
+    }
+    pub fn audio(&self) -> &AudioHost {
+        &self.audio
+    }
+
+    fn open_audio(&mut self) -> Result<(), String> {
+        let mut slot = None;
+        let (hub, preset) = (&self.hub, &self.preset);
+        let mut build = |sr: u32| {
+            let (core, h) = build_engine(sr, hub.subscribe(), preset);
+            slot = Some(h);
+            core
+        };
+        let r = self.audio.open(&mut build).map(|_| ());
+        self.install(slot, r.is_ok());
+        r
+    }
+
+    fn restart_audio(&mut self, cfg: AudioConfig) -> Result<(), String> {
+        let mut slot = None;
+        let (hub, preset) = (&self.hub, &self.preset);
+        let mut build = |sr: u32| {
+            let (core, h) = build_engine(sr, hub.subscribe(), preset);
+            slot = Some(h);
+            core
+        };
+        let r = self.audio.restart(cfg, &mut build).map(|_| ());
+        // On failure `restart` may have re-opened the previous config (slot holds that engine).
+        let alive = self.audio.info().is_some();
+        self.install(slot, alive);
+        r
+    }
+
+    /// Adopt the handles of the engine that is now streaming (or drop everything if none is).
+    fn install(&mut self, handles: Option<EngineHandles>, alive: bool) {
+        self.pending.clear();
+        match handles.filter(|_| alive) {
+            Some(h) => {
+                self.sample_rate = h.sample_rate;
+                self.cmd_tx = Some(h.cmd_tx);
+                self.telemetry_rx = Some(h.telemetry_rx);
+                self.meters = Some(h.meters);
+                self.worker.attach(h.feed);
+                // Samples loaded earlier belong to the old engine: reload at the new rate.
+                for (pad, path) in self.pad_paths.clone() {
+                    self.loader.request(pad, path, self.sample_rate);
+                }
+            }
+            None => {
+                self.cmd_tx = None;
+                self.telemetry_rx = None;
+                self.meters = None;
+            }
+        }
+    }
+
+    fn refresh_devices(&mut self) {
+        self.audio_devices = self.audio.devices();
+        self.midi_ports = self.midi.list_ports();
+    }
+
+    fn set_midi_out(&mut self, label: Option<String>) {
+        match &label {
+            Some(l) => self.worker.set_sink(Some(self.midi.sink_factory(l))),
+            None => self.worker.set_sink(None),
+        }
+        self.current_midi = label;
+    }
+
+    fn queue(&mut self, cmd: EngineCommand) {
+        if matches!(cmd, EngineCommand::LoadPreset(_)) {
+            // A newer preset supersedes any not-yet-delivered one.
+            self.pending
+                .retain(|c| !matches!(c, EngineCommand::LoadPreset(_)));
+        }
+        self.pending.push_back(cmd);
+    }
+
+    fn queue_preset(&mut self) {
+        let p = Box::new(self.preset.clone());
+        self.queue(EngineCommand::LoadPreset(p));
+        self.preset_dirty = false;
+    }
+
+    pub fn handle_actions(&mut self, actions: Vec<UiAction>) {
+        for a in actions {
+            self.handle_action(a);
+        }
+    }
+
+    pub fn handle_action(&mut self, action: UiAction) {
+        match action {
+            UiAction::SelectPreset(i) => {
+                if let Some(p) = self.presets.get(i) {
+                    self.preset = p.clone();
+                    self.preset_index = i;
+                    self.queue_preset();
+                }
+            }
+            UiAction::SavePreset(name) => self.save_preset(name),
+            // The engine has no panic entry point; reloading the current preset flushes the
+            // router (NoteOff + AllNotesOff), panics the synth and fades the sampler.
+            UiAction::Panic => self.queue_preset(),
+            UiAction::RecenterImu => self.ui_client.recenter_imu(),
+            UiAction::DropWav { pad, path } => {
+                if pad < PAD_COUNT {
+                    self.loader.request(pad, path, self.sample_rate);
+                }
+            }
+            UiAction::UpdateParam(change) => {
+                if let pulsepad_ui::ParamChange::QuantizeLatch(b) = change {
+                    self.quantize_latch = b;
+                } else if apply_param(&mut self.preset, &change) {
+                    self.preset_dirty = true;
+                }
+            }
+            UiAction::SelectController(id) => {
+                self.ui_client.select_device(id.clone());
+                self.selected_controller = id;
+            }
+            UiAction::ClaimFocus => self.ui_client.claim_focus(),
+            UiAction::OpenAudioSettings(change) => self.audio_settings(change),
+            // The engine has no external note-injection API; auditioning is not wired.
+            UiAction::AuditionPad(_) => {}
+        }
+    }
+
+    fn save_preset(&mut self, name: String) {
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        let mut p = self.preset.clone();
+        p.name = name.clone();
+        match PresetStore::save_preset(&p, &self.preset_dir) {
+            Ok(path) => {
+                self.status = format!("saved {}", path.display());
+                self.preset.name = name.clone();
+                let idx = match self.presets.iter().position(|x| x.name == name) {
+                    Some(i) => {
+                        self.presets[i] = p;
+                        i
+                    }
+                    None => {
+                        self.presets.push(p);
+                        self.presets.len() - 1
+                    }
+                };
+                self.preset_index = idx;
+            }
+            Err(e) => self.status = format!("save failed: {e}"),
+        }
+    }
+
+    fn audio_settings(&mut self, change: AudioSettingsChange) {
+        if let Some(label) = change.midi_out {
+            self.set_midi_out(Some(label));
+        }
+        if change.output_device.is_some() || change.buffer_size.is_some() {
+            let mut cfg = self.audio.config().clone();
+            if let Some(d) = change.output_device {
+                cfg.device = Some(d);
+            }
+            if let Some(b) = change.buffer_size {
+                cfg.buffer_size = b.clamp(16, 4096);
+            }
+            self.status = match self.restart_audio(cfg) {
+                Ok(()) => String::new(),
+                Err(e) => format!("audio: {e}"),
+            };
+            self.refresh_devices();
+        }
+    }
+
+    /// Once per UI frame: move finished WAVs / preset edits to the engine, drain telemetry and
+    /// meters, forward haptic output to the controller and refresh the [`UiViewState`].
+    pub fn tick(&mut self) -> &UiViewState {
+        for done in self.loader.poll() {
+            match done.result {
+                Ok(buf) => {
+                    self.pad_paths.retain(|(p, _)| *p != done.pad);
+                    self.pad_paths.push((done.pad, done.path));
+                    self.queue(EngineCommand::SwapPad { pad: done.pad, buf });
+                }
+                Err(e) => self.status = format!("wav: {e}"),
+            }
+        }
+        if self.preset_dirty {
+            self.queue_preset();
+        }
+        if let Some(tx) = self.cmd_tx.as_mut() {
+            while let Some(cmd) = self.pending.pop_front() {
+                if let Err(rtrb::PushError::Full(c)) = tx.push(cmd) {
+                    self.pending.push_front(c);
+                    break;
+                }
+            }
+        }
+        if let Some(rx) = self.telemetry_rx.as_mut() {
+            while let Ok(t) = rx.pop() {
+                self.last_telemetry = t;
+            }
+        }
+        if self.forwarded_output != Some(self.last_telemetry.output) {
+            self.ui_client.set_output(self.last_telemetry.output);
+            self.forwarded_output = Some(self.last_telemetry.output);
+        }
+        if let Some(m) = &self.meters {
+            let (l, r) = m.take();
+            self.peak = (l.max(self.peak.0 * 0.9), r.max(self.peak.1 * 0.9));
+        }
+        self.publish()
+    }
+
+    fn publish(&mut self) -> &UiViewState {
+        let err = self
+            .midi_status
+            .lock()
+            .map(|s| !s.is_empty())
+            .unwrap_or(false);
+        let v = &mut self.view;
+        v.snapshot = self.ui_client.snapshot();
+        v.preset.clone_from(&self.preset);
+        v.preset_names = self.presets.iter().map(|p| p.name.clone()).collect();
+        v.preset_index = self.preset_index;
+        v.controllers = self
+            .ui_client
+            .connected_devices()
+            .into_iter()
+            .enumerate()
+            .map(|(i, d)| ControllerEntry {
+                label: format!("{:?} #{}", d.kind, i + 1),
+                id: d.id,
+            })
+            .collect();
+        v.selected_controller = self.selected_controller.clone();
+        v.focus_claimed = self.ui_client.has_focus();
+        v.permission_hint = self.ui_client.permission_hint();
+        v.visual.peak_l = self.peak.0;
+        v.visual.peak_r = self.peak.1;
+        v.visual.active_voices = self.last_telemetry.active_voices;
+        let base = self.current_midi.as_deref().unwrap_or(NO_MIDI_LABEL);
+        v.midi_out_label = if err {
+            format!("{base} (error)")
+        } else {
+            base.to_string()
+        };
+        v.quantize_latch = self.quantize_latch;
+        v.audio_output_devices = self.audio_devices.clone();
+        v.current_output_device = self.audio.info().map(|i| i.device.clone());
+        v.buffer_size = self.audio.config().buffer_size;
+        v.midi_outputs = self.midi_ports.clone();
+        v.current_midi_out = self.current_midi.clone();
+        &self.view
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio_host::{NullBackend, NullHandle};
+    use crate::midi_host::{MidiSink, SinkFactory};
+    use pulsepad_controller::hub::MockDriver;
+    use pulsepad_core::{ControlId, ControllerSnapshot};
+    use pulsepad_ui::ParamChange;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    type Log = Arc<Mutex<Vec<Vec<u8>>>>;
+
+    struct Recorder(Log);
+    impl MidiSink for Recorder {
+        fn send(&mut self, bytes: &[u8]) -> Result<(), String> {
+            self.0.lock().unwrap().push(bytes.to_vec());
+            Ok(())
+        }
+    }
+
+    struct FakeMidi {
+        log: Log,
+        opened: Arc<Mutex<Vec<String>>>,
+    }
+    impl MidiBackend for FakeMidi {
+        fn list_ports(&self) -> Vec<String> {
+            vec!["Fake A".into(), "Fake B".into()]
+        }
+        fn sink_factory(&self, label: &str) -> SinkFactory {
+            let (log, opened, label) = (self.log.clone(), self.opened.clone(), label.to_string());
+            Box::new(move || {
+                opened.lock().unwrap().push(label);
+                Ok(Box::new(Recorder(log)) as Box<dyn MidiSink>)
+            })
+        }
+    }
+
+    struct Rig {
+        app: HostApp,
+        null: NullHandle,
+        log: Log,
+        opened: Arc<Mutex<Vec<String>>>,
+        dir: PathBuf,
+    }
+
+    fn wait_for(what: &str, mut f: impl FnMut() -> bool) {
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(3) {
+            if f() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    fn rig(name: &str, snap: ControllerSnapshot) -> Rig {
+        let dir = std::env::temp_dir().join(format!("pulsepad-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let hub = ControllerHub::new_for_test(MockDriver::new_dualsense().with_snapshot(snap));
+        let probe = hub.subscribe();
+        wait_for("controller snapshot", || {
+            probe.snapshot().connected == snap.connected
+        });
+        let (backend, null) = NullBackend::new();
+        let log = Log::default();
+        let opened = Arc::new(Mutex::new(Vec::new()));
+        let midi = FakeMidi {
+            log: log.clone(),
+            opened: opened.clone(),
+        };
+        let (app, _fft_rx) =
+            HostApp::new(hub, Box::new(backend), Box::new(midi), dir.join("presets"));
+        Rig {
+            app,
+            null,
+            log,
+            opened,
+            dir,
+        }
+    }
+
+    fn pressed(ids: &[ControlId]) -> ControllerSnapshot {
+        let mut s = ControllerSnapshot {
+            connected: true,
+            ..Default::default()
+        };
+        for id in ids {
+            s.set_button(*id, true);
+        }
+        s
+    }
+
+    fn render_blocks(r: &Rig, n: usize) -> Vec<f32> {
+        let mut all = Vec::new();
+        for _ in 0..n {
+            all.extend(r.null.render(128).expect("stream open"));
+        }
+        all
+    }
+
+    #[test]
+    fn startup_prefers_128_frames_at_48k_and_opens_default_midi() {
+        let r = rig("startup", ControllerSnapshot::default());
+        let info = r.null.info().unwrap();
+        assert_eq!(
+            (info.sample_rate, info.channels, info.buffer_frames),
+            (48_000, 2, Some(128))
+        );
+        wait_for("midi sink opened", || !r.opened.lock().unwrap().is_empty());
+        assert_eq!(r.opened.lock().unwrap()[0], "Fake A");
+        assert_eq!(r.app.status(), "");
+        let _ = std::fs::remove_dir_all(&r.dir);
+    }
+
+    #[test]
+    fn engine_blocks_emit_midi_bytes_and_finite_audio_from_controller_snapshot() {
+        let mut r = rig("e2e", pressed(&[ControlId::Cross]));
+        let audio = render_blocks(&r, 40);
+        assert!(audio.iter().all(|s| s.is_finite()), "audio must be finite");
+        assert!(
+            audio.iter().any(|s| s.abs() > 1e-4),
+            "a held pad should be audible"
+        );
+        wait_for("note-on on the MIDI sink", || {
+            r.log
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|m| m.len() == 3 && m[0] == 0x90 && m[2] > 0)
+        });
+        let v = r.app.tick().clone();
+        assert!(
+            v.visual.peak_l > 0.0 || v.visual.peak_r > 0.0,
+            "meters published"
+        );
+        assert!(v.snapshot.button(ControlId::Cross));
+        assert_eq!(v.midi_out_label, "Fake A");
+        assert_eq!(v.audio_output_devices, vec![NullBackend::DEVICE]);
+        assert_eq!(v.midi_outputs, vec!["Fake A", "Fake B"]);
+        assert!(v.preset_names.len() >= 7);
+        let _ = std::fs::remove_dir_all(&r.dir);
+    }
+
+    #[test]
+    fn select_preset_reaches_engine_silent_preset_mutes_audio_but_midi_flows() {
+        let mut r = rig("preset", pressed(&[ControlId::Cross]));
+        render_blocks(&r, 4);
+        r.app.handle_action(UiAction::SelectPreset(6)); // factory preset 7: mute_internal_audio
+        r.app.tick();
+        render_blocks(&r, 4); // delivers the command + 4 ms fade
+        let tail = render_blocks(&r, 8);
+        assert!(
+            tail.iter().all(|s| *s == 0.0),
+            "preset 7 must be exactly silent"
+        );
+        assert_eq!(r.app.tick().preset_index, 6);
+        let _ = std::fs::remove_dir_all(&r.dir);
+    }
+
+    #[test]
+    fn update_param_is_coalesced_and_save_preset_writes_user_dir() {
+        let mut r = rig(
+            "params",
+            ControllerSnapshot {
+                connected: true,
+                ..Default::default()
+            },
+        );
+        r.app.handle_actions(vec![
+            UiAction::UpdateParam(ParamChange::FilterCutoff(500.0)),
+            UiAction::UpdateParam(ParamChange::FilterCutoff(900.0)),
+            UiAction::UpdateParam(ParamChange::QuantizeLatch(true)),
+        ]);
+        let v = r.app.tick().clone();
+        assert_eq!(v.preset.filter.cutoff_hz, 900.0);
+        assert!(v.quantize_latch);
+        assert_eq!(r.app.pending.len(), 0, "pending commands were delivered");
+        render_blocks(&r, 2);
+        r.app.handle_action(UiAction::SavePreset("My Lead".into()));
+        assert!(r.dir.join("presets").join("My_Lead.ron").exists());
+        let v = r.app.tick().clone();
+        assert_eq!(v.preset_names.last().unwrap(), "My Lead");
+        assert_eq!(v.preset_index, v.preset_names.len() - 1);
+        let _ = std::fs::remove_dir_all(&r.dir);
+    }
+
+    #[test]
+    fn drop_wav_decodes_off_thread_and_is_sent_via_command_queue() {
+        let mut r = rig(
+            "wav",
+            ControllerSnapshot {
+                connected: true,
+                ..Default::default()
+            },
+        );
+        std::fs::create_dir_all(&r.dir).unwrap();
+        let path = r.dir.join("kick.wav");
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 44_100,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut w = hound::WavWriter::create(&path, spec).unwrap();
+        for i in 0..4410 {
+            w.write_sample(((i as f32 * 0.05).sin() * 12_000.0) as i16)
+                .unwrap();
+        }
+        w.finalize().unwrap();
+        r.app.handle_action(UiAction::DropWav {
+            pad: 2,
+            path: path.clone(),
+        });
+        r.app.handle_action(UiAction::DropWav {
+            pad: 99,
+            path: path.clone(),
+        }); // ignored
+        wait_for("wav loaded", || {
+            r.app.tick();
+            !r.app.loaded_pads().is_empty()
+        });
+        assert_eq!(r.app.loaded_pads(), &[(2, path)]);
+        render_blocks(&r, 2); // engine drains the SwapPad and reclaims the old buffer
+        r.app.handle_action(UiAction::DropWav {
+            pad: 1,
+            path: r.dir.join("missing.wav"),
+        });
+        wait_for("error reported", || {
+            r.app.tick();
+            r.app.status().starts_with("wav:")
+        });
+        let _ = std::fs::remove_dir_all(&r.dir);
+    }
+
+    #[test]
+    fn audio_settings_restart_stream_and_switch_midi_port() {
+        let mut r = rig("settings", pressed(&[ControlId::Cross]));
+        r.app
+            .handle_action(UiAction::OpenAudioSettings(AudioSettingsChange {
+                buffer_size: Some(256),
+                midi_out: Some("Fake B".into()),
+                ..Default::default()
+            }));
+        assert_eq!(r.null.info().unwrap().buffer_frames, Some(256));
+        let audio = render_blocks(&r, 8);
+        assert!(audio.iter().all(|s| s.is_finite()));
+        wait_for("second midi port opened", || {
+            r.opened.lock().unwrap().contains(&"Fake B".to_string())
+        });
+        let v = r.app.tick().clone();
+        assert_eq!(
+            (v.buffer_size, v.current_midi_out.as_deref()),
+            (256, Some("Fake B"))
+        );
+        // New engine keeps working after the restart and still feeds MIDI.
+        r.log.lock().unwrap().clear();
+        render_blocks(&r, 40);
+        wait_for("midi after restart", || !r.log.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&r.dir);
+    }
+
+    #[test]
+    fn controller_actions_reach_the_hub_client() {
+        let mut r = rig(
+            "ctl",
+            ControllerSnapshot {
+                connected: true,
+                ..Default::default()
+            },
+        );
+        r.app.handle_action(UiAction::ClaimFocus);
+        r.app
+            .handle_action(UiAction::SelectController(Some("mock-dualsense".into())));
+        r.app.handle_action(UiAction::RecenterImu);
+        let v = r.app.tick().clone();
+        assert!(v.focus_claimed);
+        assert_eq!(v.selected_controller.as_deref(), Some("mock-dualsense"));
+        wait_for("device listed", || !r.app.tick().controllers.is_empty());
+        let _ = std::fs::remove_dir_all(&r.dir);
+    }
+
+    #[test]
+    fn panic_flushes_notes_with_all_notes_off() {
+        let mut r = rig("panic", pressed(&[ControlId::Cross]));
+        render_blocks(&r, 40);
+        wait_for("note on", || {
+            r.log.lock().unwrap().iter().any(|m| m[0] == 0x90)
+        });
+        r.app.handle_action(UiAction::Panic);
+        r.app.tick();
+        render_blocks(&r, 8);
+        wait_for("all notes off", || {
+            r.log
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|m| m[..] == [0xB0, 123, 0])
+        });
+        let _ = std::fs::remove_dir_all(&r.dir);
+    }
+}

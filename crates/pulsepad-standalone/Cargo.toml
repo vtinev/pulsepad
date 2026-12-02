@@ -1,0 +1,29 @@
+[package]
+name = "pulsepad-standalone"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+pulsepad-core = { path = "../pulsepad-core" }
+pulsepad-dsp = { path = "../pulsepad-dsp" }
+pulsepad-ui = { path = "../pulsepad-ui" }
+pulsepad-controller = { path = "../pulsepad-controller", default-features = false }
+rtrb.workspace = true
+eframe = { version = "0.34.1", optional = true }
+cpal = { version = "0.17", optional = true }
+midir = { version = "0.10", optional = true }
+dirs = "6"
+egui.workspace = true
+
+[features]
+default = ["gui", "audio", "midi", "hid", "gilrs"]
+gui = ["dep:eframe"]
+audio = ["dep:cpal"]
+midi = ["dep:midir"]
+hid = ["pulsepad-controller/hid"]
+gilrs = ["pulsepad-controller/gilrs"]
+
+[dev-dependencies]
+hound = "3.5.1"
+pulsepad-controller = { path = "../pulsepad-controller", default-features = false, features = ["test-util"] }
