@@ -1,0 +1,11 @@
+[package]
+name = "pulsepad-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+egui.workspace = true
+pulsepad-core = { path = "../pulsepad-core" }
+realfft.workspace = true
+rtrb.workspace = true
