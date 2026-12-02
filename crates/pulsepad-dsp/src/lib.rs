@@ -4,3 +4,8 @@ pub mod scale;
 
 pub use router::*;
 pub use scale::*;
+pub mod sampler;
+pub mod synth;
+
+pub use sampler::*;
+pub use synth::*;

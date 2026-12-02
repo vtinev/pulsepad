@@ -1,0 +1,521 @@
+//! WAV sample loading (off-thread), procedural factory kit and the 8-pad sample bank.
+use pulsepad_core::{SamplerParams, PAD_COUNT};
+use std::f32::consts::TAU;
+use std::path::Path;
+use std::sync::Arc;
+
+pub const MAX_WAV_BYTES: u64 = 10 * 1024 * 1024;
+const SAMPLE_VOICES: usize = 8;
+
+#[derive(Clone, Debug)]
+pub struct SampleBuffer {
+    /// Mono, or interleaved stereo.
+    pub data: Arc<[f32]>,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub name: String,
+}
+
+impl SampleBuffer {
+    pub fn new(data: Vec<f32>, sample_rate: u32, channels: u16, name: impl Into<String>) -> Self {
+        Self {
+            data: data.into(),
+            sample_rate,
+            channels,
+            name: name.into(),
+        }
+    }
+    pub fn empty() -> Self {
+        Self::new(Vec::new(), 48_000, 1, "")
+    }
+    pub fn frames(&self) -> usize {
+        self.data.len() / self.channels.max(1) as usize
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SampleLoadError {
+    TooLarge { bytes: u64, max_bytes: u64 },
+    UnsupportedFormat(String),
+    Io(String),
+}
+
+impl std::fmt::Display for SampleLoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooLarge { bytes, max_bytes } => {
+                write!(f, "file too large: {bytes} > {max_bytes} bytes")
+            }
+            Self::UnsupportedFormat(s) => write!(f, "unsupported WAV: {s}"),
+            Self::Io(s) => write!(f, "io error: {s}"),
+        }
+    }
+}
+impl std::error::Error for SampleLoadError {}
+
+/// Load a WAV (16/24-bit int or 32-bit float, mono/stereo), enforcing the size cap before
+/// decoding, and resample to `target_sr`. Not real-time safe: call from a loader thread.
+pub fn load_wav_for_host(path: &Path, target_sr: u32) -> Result<SampleBuffer, SampleLoadError> {
+    let bytes = std::fs::metadata(path)
+        .map_err(|e| SampleLoadError::Io(e.to_string()))?
+        .len();
+    if bytes > MAX_WAV_BYTES {
+        return Err(SampleLoadError::TooLarge {
+            bytes,
+            max_bytes: MAX_WAV_BYTES,
+        });
+    }
+    if target_sr == 0 {
+        return Err(SampleLoadError::UnsupportedFormat(
+            "target sample rate is 0".into(),
+        ));
+    }
+    let bad = |e: hound::Error| match e {
+        hound::Error::IoError(io) if io.kind() != std::io::ErrorKind::UnexpectedEof => {
+            SampleLoadError::Io(io.to_string())
+        }
+        other => SampleLoadError::UnsupportedFormat(other.to_string()),
+    };
+    let mut reader = hound::WavReader::open(path).map_err(bad)?;
+    let spec = reader.spec();
+    if spec.channels == 0 || spec.channels > 2 {
+        return Err(SampleLoadError::UnsupportedFormat(format!(
+            "{} channels",
+            spec.channels
+        )));
+    }
+    if spec.sample_rate == 0 {
+        return Err(SampleLoadError::UnsupportedFormat("sample rate 0".into()));
+    }
+    let samples: Vec<f32> = match (spec.sample_format, spec.bits_per_sample) {
+        (hound::SampleFormat::Int, 16) => reader
+            .samples::<i16>()
+            .map(|s| s.map(|v| v as f32 / 32_768.0))
+            .collect::<Result<_, _>>()
+            .map_err(bad)?,
+        (hound::SampleFormat::Int, 24) => reader
+            .samples::<i32>()
+            .map(|s| s.map(|v| v as f32 / 8_388_608.0))
+            .collect::<Result<_, _>>()
+            .map_err(bad)?,
+        (hound::SampleFormat::Float, 32) => reader
+            .samples::<f32>()
+            .collect::<Result<_, _>>()
+            .map_err(bad)?,
+        (f, b) => return Err(SampleLoadError::UnsupportedFormat(format!("{f:?} {b}-bit"))),
+    };
+    let samples: Vec<f32> = samples
+        .into_iter()
+        .map(|s| {
+            if s.is_finite() {
+                s.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let ch = spec.channels as usize;
+    let data = if spec.sample_rate == target_sr {
+        samples
+    } else {
+        resample_linear(&samples, ch, spec.sample_rate, target_sr)
+    };
+    let name = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    Ok(SampleBuffer::new(data, target_sr, spec.channels, name))
+}
+
+/// Linear interpolation: cheap and adequate for pads; no anti-alias filter, so large
+/// downsampling ratios may alias slightly.
+fn resample_linear(src: &[f32], ch: usize, from: u32, to: u32) -> Vec<f32> {
+    let in_frames = src.len() / ch;
+    if in_frames == 0 {
+        return Vec::new();
+    }
+    let out_frames = ((in_frames as u64 * to as u64) / from as u64) as usize;
+    let step = from as f64 / to as f64;
+    let mut out = Vec::with_capacity(out_frames * ch);
+    for i in 0..out_frames {
+        let pos = i as f64 * step;
+        let i0 = (pos as usize).min(in_frames - 1);
+        let i1 = (i0 + 1).min(in_frames - 1);
+        let f = (pos - i0 as f64) as f32;
+        for c in 0..ch {
+            out.push(src[i0 * ch + c] * (1.0 - f) + src[i1 * ch + c] * f);
+        }
+    }
+    out
+}
+
+struct Rng(u32);
+impl Rng {
+    /// xorshift32 white noise in -1..1, deterministic.
+    fn next(&mut self) -> f32 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.0 = x;
+        (x as f32 / u32::MAX as f32) * 2.0 - 1.0
+    }
+}
+
+fn finish(mut v: Vec<f32>, sr: u32, name: &str) -> SampleBuffer {
+    let peak = v.iter().fold(0.0f32, |m, s| m.max(s.abs())).max(1e-9);
+    let fade = ((sr as f32 * 0.005) as usize).clamp(1, v.len());
+    let n = v.len();
+    for (i, s) in v.iter_mut().enumerate() {
+        *s = *s / peak * 0.9;
+        if i >= n - fade {
+            *s *= (n - 1 - i) as f32 / fade as f32;
+        }
+    }
+    SampleBuffer::new(v, sr, 1, name)
+}
+
+/// Eight original, procedurally synthesized one-shots (deterministic; CC0 by construction).
+pub fn generate_factory_kit(sample_rate: u32) -> [SampleBuffer; PAD_COUNT] {
+    let sr = sample_rate.max(8_000);
+    let srf = sr as f32;
+    let gen = |secs: f32, f: &mut dyn FnMut(f32, usize) -> f32| -> Vec<f32> {
+        (0..(secs * srf) as usize)
+            .map(|i| f(i as f32 / srf, i))
+            .collect()
+    };
+    let mut rng = Rng(0x1234_5678);
+    // Sub Kick: exponential pitch drop sine.
+    let mut ph = 0.0f32;
+    let kick = gen(0.5, &mut |t, _| {
+        ph += (45.0 + 110.0 * (-t * 30.0).exp()) / srf;
+        (ph * TAU).sin() * (-t * 7.0).exp()
+    });
+    // Rim Snare: 190Hz body + noise.
+    let mut p = 0.0f32;
+    let snare = gen(0.3, &mut |t, _| {
+        p += 190.0 / srf;
+        (p * TAU).sin() * (-t * 25.0).exp() * 0.6 + rng.next() * (-t * 18.0).exp()
+    });
+    // Metallic Hat: inharmonic square cluster + noise.
+    let freqs = [205.3f32, 304.4, 369.6, 522.7, 540.0, 800.0];
+    let mut hp = [0.0f32; 6];
+    let mut hn = Rng(0x9E37_79B9);
+    let hat = gen(0.15, &mut |t, _| {
+        let mut s = 0.0;
+        for (k, f) in freqs.iter().enumerate() {
+            hp[k] = (hp[k] + f * 7.0 / srf).fract();
+            s += if hp[k] < 0.5 { 1.0 } else { -1.0 };
+        }
+        (s / 6.0 * 0.6 + hn.next() * 0.4) * (-t * 35.0).exp()
+    });
+    // Clap: three noise bursts then a tail.
+    let mut cn = Rng(0xDEAD_BEEF);
+    let clap = gen(0.35, &mut |t, _| {
+        let burst = [0.0f32, 0.012, 0.024]
+            .iter()
+            .map(|&o| {
+                if t >= o {
+                    (-(t - o) * 250.0).exp()
+                } else {
+                    0.0
+                }
+            })
+            .sum::<f32>()
+            * 0.5;
+        cn.next() * (burst + (-t * 14.0).exp() * 0.5)
+    });
+    // Foley Click: very short noise + high tick.
+    let mut fnz = Rng(0x0BAD_F00D);
+    let click = gen(0.06, &mut |t, _| {
+        (fnz.next() * 0.5 + (t * 2_800.0 * TAU).sin() * 0.5) * (-t * 120.0).exp()
+    });
+    // Tom: 120Hz w/ pitch drop.
+    let mut tp = 0.0f32;
+    let tom = gen(0.45, &mut |t, _| {
+        tp += (110.0 + 90.0 * (-t * 18.0).exp()) / srf;
+        (tp * TAU).sin() * (-t * 8.0).exp()
+    });
+    // Acid Zap: fast downward saw sweep.
+    let mut zp = 0.0f32;
+    let zap = gen(0.3, &mut |t, _| {
+        zp = (zp + (150.0 + 3_000.0 * (-t * 22.0).exp()) / srf).fract();
+        (zp * 2.0 - 1.0) * (-t * 9.0).exp()
+    });
+    // Sub Drop: slow descending sine with soft attack.
+    let mut sp = 0.0f32;
+    let drop = gen(1.0, &mut |t, _| {
+        sp += (90.0 * (-t * 2.2).exp() + 28.0) / srf;
+        (sp * TAU).sin() * (1.0 - (-t * 200.0).exp()) * (-t * 2.5).exp()
+    });
+    [
+        finish(kick, sr, "Sub Kick"),
+        finish(snare, sr, "Rim Snare"),
+        finish(hat, sr, "Metallic Hat"),
+        finish(clap, sr, "Clap"),
+        finish(click, sr, "Foley Click"),
+        finish(tom, sr, "Tom"),
+        finish(zap, sr, "Acid Zap"),
+        finish(drop, sr, "Sub Drop"),
+    ]
+}
+
+#[derive(Copy, Clone)]
+struct SVoice {
+    active: bool,
+    pad: usize,
+    pos: f64,
+    gain: f32,
+    age: u64,
+}
+
+pub struct SampleBank {
+    sr: f32,
+    pads: [SampleBuffer; PAD_COUNT],
+    voices: [SVoice; SAMPLE_VOICES],
+    counter: u64,
+    start: f32,
+}
+
+impl SampleBank {
+    pub fn new(sample_rate: f32) -> Self {
+        Self {
+            sr: if sample_rate.is_finite() && sample_rate > 1000.0 {
+                sample_rate
+            } else {
+                48_000.0
+            },
+            pads: std::array::from_fn(|_| SampleBuffer::empty()),
+            voices: [SVoice {
+                active: false,
+                pad: 0,
+                pos: 0.0,
+                gain: 0.0,
+                age: 0,
+            }; SAMPLE_VOICES],
+            counter: 0,
+            start: 0.0,
+        }
+    }
+
+    /// Replace a pad's buffer and hand back the old one so the caller can drop it off the audio
+    /// thread. Voices playing that pad are stopped. An invalid pad returns `buf` untouched.
+    pub fn swap_pad(&mut self, pad: usize, buf: SampleBuffer) -> SampleBuffer {
+        if pad >= PAD_COUNT {
+            return buf;
+        }
+        for v in self.voices.iter_mut().filter(|v| v.pad == pad) {
+            v.active = false;
+        }
+        std::mem::replace(&mut self.pads[pad], buf)
+    }
+
+    /// Voices read pads by index (no `Arc` clone/drop on the audio thread).
+    pub fn trigger(&mut self, pad: usize, vel: f32) {
+        if pad >= PAD_COUNT || self.pads[pad].frames() == 0 {
+            return;
+        }
+        let vel = if vel.is_finite() {
+            vel.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.counter += 1;
+        let mut idx = 0;
+        for i in 0..SAMPLE_VOICES {
+            if !self.voices[i].active {
+                idx = i;
+                break;
+            }
+            if self.voices[i].age < self.voices[idx].age {
+                idx = i;
+            }
+        }
+        let frames = self.pads[pad].frames();
+        self.voices[idx] = SVoice {
+            active: true,
+            pad,
+            pos: (self.start as f64 * frames as f64).floor(),
+            gain: vel,
+            age: self.counter,
+        };
+    }
+
+    pub fn next_stereo(&mut self, params: &SamplerParams) -> (f32, f32) {
+        let start = if params.start.is_finite() {
+            params.start.clamp(0.0, 0.99)
+        } else {
+            0.0
+        };
+        self.start = start;
+        let semis = if params.pitch_semitones.is_finite() {
+            params.pitch_semitones.clamp(-48.0, 48.0)
+        } else {
+            0.0
+        };
+        let pitch = 2f64.powf(semis as f64 / 12.0);
+        let (mut l, mut r) = (0.0f32, 0.0f32);
+        for v in self.voices.iter_mut().filter(|v| v.active) {
+            let buf = &self.pads[v.pad];
+            let frames = buf.frames();
+            let i0 = v.pos as usize;
+            if i0 >= frames {
+                v.active = false;
+                continue;
+            }
+            let i1 = (i0 + 1).min(frames - 1);
+            let f = (v.pos - i0 as f64) as f32;
+            let d = &buf.data;
+            let (a, b) = if buf.channels >= 2 {
+                (
+                    d[i0 * 2] * (1.0 - f) + d[i1 * 2] * f,
+                    d[i0 * 2 + 1] * (1.0 - f) + d[i1 * 2 + 1] * f,
+                )
+            } else {
+                let m = d[i0] * (1.0 - f) + d[i1] * f;
+                (m, m)
+            };
+            l += a * v.gain;
+            r += b * v.gain;
+            v.pos += buf.sample_rate as f64 / self.sr as f64 * pitch;
+        }
+        let fin = |x: f32| {
+            if x.is_finite() {
+                x.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            }
+        };
+        (fin(l), fin(r))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pulsepad_core::SamplerParams;
+    use std::path::Path;
+
+    fn write_test_wav(path: &Path, sr: u32, frames: usize, channels: u16) {
+        let spec = hound::WavSpec {
+            channels,
+            sample_rate: sr,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut w = hound::WavWriter::create(path, spec).unwrap();
+        for i in 0..frames {
+            let s = ((i as f32 * 0.05).sin() * 12_000.0) as i16;
+            for _ in 0..channels {
+                w.write_sample(s).unwrap();
+            }
+        }
+        w.finalize().unwrap();
+    }
+
+    fn tmp(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("pulsepad_{}_{name}", std::process::id()))
+    }
+
+    #[test]
+    fn wav_loader_rejects_oversized_or_corrupt_and_resamples_44100_to_48000() {
+        let bad = tmp("corrupt.wav");
+        std::fs::write(&bad, b"not a wav file").unwrap();
+        assert!(matches!(
+            load_wav_for_host(&bad, 48_000),
+            Err(SampleLoadError::UnsupportedFormat(_))
+        ));
+
+        let good = tmp("44k.wav");
+        write_test_wav(&good, 44_100, 4410, 1);
+        let buf = load_wav_for_host(&good, 48_000).expect("valid 44.1k wav");
+        assert_eq!(buf.sample_rate, 48_000);
+        assert!((buf.frames() as i32 - 4800).abs() <= 4);
+    }
+
+    #[test]
+    fn wav_loader_rejects_oversized_before_decoding() {
+        let big = tmp("big.wav");
+        let f = std::fs::File::create(&big).unwrap();
+        f.set_len(10 * 1024 * 1024 + 1).unwrap();
+        drop(f);
+        assert!(matches!(
+            load_wav_for_host(&big, 48_000),
+            Err(SampleLoadError::TooLarge { .. })
+        ));
+        let missing = tmp("missing.wav");
+        assert!(matches!(
+            load_wav_for_host(&missing, 48_000),
+            Err(SampleLoadError::Io(_))
+        ));
+    }
+
+    #[test]
+    fn wav_loader_handles_96k_mono_and_stereo() {
+        let m = tmp("96k.wav");
+        write_test_wav(&m, 96_000, 9600, 1);
+        let b = load_wav_for_host(&m, 48_000).unwrap();
+        assert_eq!((b.sample_rate, b.channels), (48_000, 1));
+        assert!((b.frames() as i32 - 4800).abs() <= 4);
+
+        let s = tmp("stereo.wav");
+        write_test_wav(&s, 44_100, 4410, 2);
+        let b = load_wav_for_host(&s, 48_000).unwrap();
+        assert_eq!((b.sample_rate, b.channels), (48_000, 2));
+        assert!((b.frames() as i32 - 4800).abs() <= 4);
+        assert_eq!(b.data.len(), b.frames() * 2);
+        assert!(b.data.iter().all(|x| x.is_finite() && x.abs() <= 1.0));
+    }
+
+    #[test]
+    fn factory_kit_has_8_distinct_finite_nonsilent_buffers() {
+        let kit = generate_factory_kit(48_000);
+        assert_eq!(kit.len(), 8);
+        for (i, b) in kit.iter().enumerate() {
+            assert_eq!(b.sample_rate, 48_000);
+            assert!(!b.data.is_empty());
+            assert!(
+                b.data.iter().all(|x| x.is_finite() && x.abs() <= 1.0),
+                "pad {i}"
+            );
+            let rms = (b.data.iter().map(|x| x * x).sum::<f32>() / b.data.len() as f32).sqrt();
+            assert!(rms > 0.01, "pad {i} rms {rms}");
+            assert!(b.data.last().unwrap().abs() < 1e-3, "pad {i} tail click");
+            for j in 0..i {
+                assert!(kit[j].data != b.data, "pads {j} and {i} identical");
+            }
+        }
+        let again = generate_factory_kit(48_000);
+        assert!(kit.iter().zip(again.iter()).all(|(a, b)| a.data == b.data));
+    }
+
+    #[test]
+    fn sample_bank_plays_swaps_and_returns_old_buffer() {
+        let mut bank = SampleBank::new(48_000.0);
+        let params = SamplerParams::default();
+        assert_eq!(bank.next_stereo(&params), (0.0, 0.0));
+        let kit = generate_factory_kit(48_000);
+        let old = bank.swap_pad(0, kit[0].clone());
+        assert_eq!(old.frames(), 0);
+        bank.trigger(0, 1.0);
+        let mut peak = 0.0f32;
+        for _ in 0..4800 {
+            let (l, r) = bank.next_stereo(&params);
+            assert!(l.is_finite() && r.is_finite());
+            peak = peak.max(l.abs());
+        }
+        assert!(peak > 0.05);
+        // out-of-range pad is ignored; swap of invalid pad hands the buffer back
+        bank.trigger(99, 1.0);
+        let back = bank.swap_pad(99, kit[1].clone());
+        assert_eq!(back.name, kit[1].name);
+        // swap while playing is safe
+        bank.trigger(0, 1.0);
+        bank.next_stereo(&params);
+        let _ = bank.swap_pad(0, kit[2].clone());
+        for _ in 0..100 {
+            let (l, r) = bank.next_stereo(&params);
+            assert!(l.is_finite() && r.is_finite());
+        }
+    }
+}
