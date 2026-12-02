@@ -511,10 +511,13 @@ mod tests {
     fn corrupt_header_rates_empty_and_huge_output_are_rejected_before_allocating() {
         for sr in [1u32, 7_999, 384_001] {
             let b = wav_bytes(sr, 1000, 1);
-            assert!(matches!(
-                load_wav_from_bytes(&b, 48_000, "x"),
-                Err(SampleLoadError::UnsupportedFormat(_))
-            ), "rate {sr}");
+            assert!(
+                matches!(
+                    load_wav_from_bytes(&b, 48_000, "x"),
+                    Err(SampleLoadError::UnsupportedFormat(_))
+                ),
+                "rate {sr}"
+            );
             let p = tmp(&format!("rate{sr}.wav"));
             std::fs::write(&p, &b).unwrap();
             assert!(load_wav_for_host(&p, 48_000).is_err());
@@ -574,7 +577,10 @@ mod tests {
         write_test_wav(&f, 44_100, 4410, 2);
         let bytes = std::fs::read(&f).unwrap();
         let b = load_wav_from_bytes(&bytes, 48_000, "mem").expect("decodes");
-        assert_eq!((b.sample_rate, b.channels, b.name.as_str()), (48_000, 2, "mem"));
+        assert_eq!(
+            (b.sample_rate, b.channels, b.name.as_str()),
+            (48_000, 2, "mem")
+        );
         assert!((b.frames() as i32 - 4800).abs() <= 4);
         // same result as the file path
         let via_file = load_wav_for_host(&f, 48_000).unwrap();

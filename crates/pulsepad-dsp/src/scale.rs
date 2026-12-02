@@ -178,7 +178,11 @@ mod tests {
 
     #[test]
     fn extreme_inputs_never_exceed_127() {
-        for scale in [QuantScale::Chord9th, QuantScale::Chord7th, QuantScale::Major] {
+        for scale in [
+            QuantScale::Chord9th,
+            QuantScale::Chord7th,
+            QuantScale::Major,
+        ] {
             for pad in 0..64 {
                 let s = ScaleQuantizer::notes_for_pad(127, scale, 5, pad);
                 assert!(s.as_slice().iter().all(|&n| n <= 127));

@@ -96,7 +96,11 @@ struct DelayLine {
 
 impl DelayLine {
     fn new(len: usize) -> Self {
-        Self { buf: vec![0.0; len], w: 0, damp: 0.0 }
+        Self {
+            buf: vec![0.0; len],
+            w: 0,
+            damp: 0.0,
+        }
     }
     fn read(&self, delay: f32) -> f32 {
         let n = self.buf.len();
@@ -131,7 +135,11 @@ struct Comb {
 }
 impl Comb {
     fn new(n: usize) -> Self {
-        Self { buf: vec![0.0; n.max(2)], i: 0, store: 0.0 }
+        Self {
+            buf: vec![0.0; n.max(2)],
+            i: 0,
+            store: 0.0,
+        }
     }
     fn tick(&mut self, x: f32, fb: f32, damp: f32) -> f32 {
         let out = self.buf[self.i];
@@ -155,7 +163,10 @@ struct Allpass {
 }
 impl Allpass {
     fn new(n: usize) -> Self {
-        Self { buf: vec![0.0; n.max(2)], i: 0 }
+        Self {
+            buf: vec![0.0; n.max(2)],
+            i: 0,
+        }
     }
     fn tick(&mut self, x: f32) -> f32 {
         let b = self.buf[self.i];
@@ -255,7 +266,13 @@ impl MasterFx {
         self.reverb.iter_mut().for_each(ReverbChannel::clear);
     }
 
-    pub fn process_stereo(&mut self, l: f32, r: f32, filter: &FilterParams, fx: &FxParams) -> (f32, f32) {
+    pub fn process_stereo(
+        &mut self,
+        l: f32,
+        r: f32,
+        filter: &FilterParams,
+        fx: &FxParams,
+    ) -> (f32, f32) {
         let nyq = (self.sr * 0.45).min(20_000.0);
         let cutoff = finite_or(filter.cutoff_hz, 4000.0).clamp(20.0, nyq);
         let res = finite_or(filter.resonance, 0.0).clamp(0.0, 0.99);
@@ -268,7 +285,14 @@ impl MasterFx {
         let rwet = finite_or(fx.reverb_wet, 0.0).clamp(0.0, 1.0);
 
         if !self.primed {
-            self.sm = Smoothed { cutoff, res, drive, delay_t: dtime, delay_wet: dwet, reverb_wet: rwet };
+            self.sm = Smoothed {
+                cutoff,
+                res,
+                drive,
+                delay_t: dtime,
+                delay_wet: dwet,
+                reverb_wet: rwet,
+            };
             self.primed = true;
         }
         let a = self.alpha;
@@ -287,7 +311,10 @@ impl MasterFx {
         let mode = filter.mode;
         let two_pole = filter.slope_24db;
 
-        let input = [finite_or(l, 0.0).clamp(-16.0, 16.0), finite_or(r, 0.0).clamp(-16.0, 16.0)];
+        let input = [
+            finite_or(l, 0.0).clamp(-16.0, 16.0),
+            finite_or(r, 0.0).clamp(-16.0, 16.0),
+        ];
         let mut y = [0.0f32; 2];
         for c in 0..2 {
             let mut x = input[c];
@@ -331,8 +358,19 @@ mod tests {
     #[test]
     fn master_fx_and_limiter_never_exceed_minus_0_3_dbfs_or_emit_nan() {
         let mut fx = MasterFx::new(48_000.0);
-        let filter = FilterParams { cutoff_hz: 18_000.0, resonance: 0.99, drive: 1.0, ..Default::default() };
-        let fx_p = FxParams { bitcrush_bits: 3.0, delay_feedback: 0.98, delay_wet: 0.9, reverb_wet: 0.9, ..Default::default() };
+        let filter = FilterParams {
+            cutoff_hz: 18_000.0,
+            resonance: 0.99,
+            drive: 1.0,
+            ..Default::default()
+        };
+        let fx_p = FxParams {
+            bitcrush_bits: 3.0,
+            delay_feedback: 0.98,
+            delay_wet: 0.9,
+            reverb_wet: 0.9,
+            ..Default::default()
+        };
         for i in 0..4096 {
             let x = if i % 7 == 0 { 12.0 } else { -8.5 };
             let (l, r) = fx.process_stereo(x, -x, &filter, &fx_p);
@@ -343,10 +381,16 @@ mod tests {
 
     fn run(filter: &FilterParams, fxp: &FxParams, n: usize, f: impl Fn(usize) -> f32) -> Vec<f32> {
         let mut fx = MasterFx::new(48_000.0);
-        (0..n).map(|i| fx.process_stereo(f(i), f(i), filter, fxp).0).collect()
+        (0..n)
+            .map(|i| fx.process_stereo(f(i), f(i), filter, fxp).0)
+            .collect()
     }
     fn dry() -> FxParams {
-        FxParams { delay_wet: 0.0, reverb_wet: 0.0, ..Default::default() }
+        FxParams {
+            delay_wet: 0.0,
+            reverb_wet: 0.0,
+            ..Default::default()
+        }
     }
     fn rms(v: &[f32]) -> f32 {
         (v.iter().map(|x| x * x).sum::<f32>() / v.len() as f32).sqrt()
@@ -371,17 +415,31 @@ mod tests {
 
     #[test]
     fn filter_modes_and_slope_shape_the_spectrum() {
-        let lp = FilterParams { cutoff_hz: 500.0, resonance: 0.1, ..Default::default() };
+        let lp = FilterParams {
+            cutoff_hz: 500.0,
+            resonance: 0.1,
+            ..Default::default()
+        };
         let hi = run(&lp, &dry(), 4800, sine(8000.0));
         let lo = run(&lp, &dry(), 4800, sine(100.0));
         assert!(rms(&hi[2400..]) < rms(&lo[2400..]) * 0.1);
-        let hp = FilterParams { mode: FilterMode::HighPass, ..lp.clone() };
+        let hp = FilterParams {
+            mode: FilterMode::HighPass,
+            ..lp.clone()
+        };
         assert!(rms(&run(&hp, &dry(), 4800, sine(100.0))[2400..]) < rms(&lo[2400..]) * 0.2);
-        let lp24 = FilterParams { slope_24db: true, ..lp.clone() };
+        let lp24 = FilterParams {
+            slope_24db: true,
+            ..lp.clone()
+        };
         let steep = run(&lp24, &dry(), 4800, sine(2000.0));
         let shallow = run(&lp, &dry(), 4800, sine(2000.0));
         assert!(rms(&steep[2400..]) < rms(&shallow[2400..]) * 0.5);
-        let bp = FilterParams { mode: FilterMode::BandPass, cutoff_hz: 1000.0, ..lp };
+        let bp = FilterParams {
+            mode: FilterMode::BandPass,
+            cutoff_hz: 1000.0,
+            ..lp
+        };
         let at = rms(&run(&bp, &dry(), 4800, sine(1000.0))[2400..]);
         let off = rms(&run(&bp, &dry(), 4800, sine(60.0))[2400..]);
         assert!(at > off * 3.0);
@@ -389,20 +447,39 @@ mod tests {
 
     #[test]
     fn bitcrush_quantizes_and_delay_echoes_and_reverb_tails() {
-        let open = FilterParams { cutoff_hz: 20_000.0, resonance: 0.0, ..Default::default() };
-        let crushed = FxParams { bitcrush_bits: 3.0, ..dry() };
+        let open = FilterParams {
+            cutoff_hz: 20_000.0,
+            resonance: 0.0,
+            ..Default::default()
+        };
+        let crushed = FxParams {
+            bitcrush_bits: 3.0,
+            ..dry()
+        };
         let out = run(&open, &crushed, 2000, sine(220.0));
         let mut levels: Vec<i32> = out.iter().map(|x| (x * 1000.0).round() as i32).collect();
         levels.sort_unstable();
         levels.dedup();
         assert!(levels.len() < 40, "{}", levels.len());
         // delay: impulse reappears ~0.1 s later
-        let d = FxParams { delay_time_s: 0.1, delay_feedback: 0.0, delay_wet: 1.0, reverb_wet: 0.0, ..Default::default() };
+        let d = FxParams {
+            delay_time_s: 0.1,
+            delay_feedback: 0.0,
+            delay_wet: 1.0,
+            reverb_wet: 0.0,
+            ..Default::default()
+        };
         let imp = run(&open, &d, 6000, |i| if i == 0 { 0.5 } else { 0.0 });
-        let peak_i = (1000..6000).max_by(|&a, &b| imp[a].abs().total_cmp(&imp[b].abs())).unwrap();
+        let peak_i = (1000..6000)
+            .max_by(|&a, &b| imp[a].abs().total_cmp(&imp[b].abs()))
+            .unwrap();
         assert!((peak_i as i32 - 4800).abs() < 40, "{peak_i}");
         // reverb tail
-        let rv = FxParams { delay_wet: 0.0, reverb_wet: 1.0, ..Default::default() };
+        let rv = FxParams {
+            delay_wet: 0.0,
+            reverb_wet: 1.0,
+            ..Default::default()
+        };
         let tail = run(&open, &rv, 20_000, |i| if i == 0 { 0.5 } else { 0.0 });
         assert!(rms(&tail[10_000..]) > 1e-5);
     }
@@ -410,7 +487,12 @@ mod tests {
     #[test]
     fn nan_inf_inputs_and_params_never_reach_output_and_reset_clears() {
         let mut fx = MasterFx::new(44_100.0);
-        let bad = FilterParams { cutoff_hz: f32::NAN, resonance: f32::INFINITY, drive: f32::NAN, ..Default::default() };
+        let bad = FilterParams {
+            cutoff_hz: f32::NAN,
+            resonance: f32::INFINITY,
+            drive: f32::NAN,
+            ..Default::default()
+        };
         let badfx = FxParams {
             bitcrush_bits: f32::NAN,
             bitcrush_rate: f32::NAN,
@@ -440,11 +522,21 @@ mod tests {
                 cutoff_hz: 20.0 + (i % 997) as f32 * 20.0,
                 resonance: 0.99,
                 drive: (i % 13) as f32 / 12.0,
-                mode: [FilterMode::LowPass, FilterMode::BandPass, FilterMode::HighPass][(i / 5000) % 3],
+                mode: [
+                    FilterMode::LowPass,
+                    FilterMode::BandPass,
+                    FilterMode::HighPass,
+                ][(i / 5000) % 3],
                 slope_24db: i % 2000 < 1000,
             };
-            let p = FxParams { bitcrush_bits: 1.0 + (i % 16) as f32, bitcrush_rate: 0.05 + (i % 7) as f32 / 8.0,
-                delay_time_s: 0.001 + (i % 1900) as f32 / 1000.0, delay_feedback: 5.0, delay_wet: 1.0, reverb_wet: 1.0 };
+            let p = FxParams {
+                bitcrush_bits: 1.0 + (i % 16) as f32,
+                bitcrush_rate: 0.05 + (i % 7) as f32 / 8.0,
+                delay_time_s: 0.001 + (i % 1900) as f32 / 1000.0,
+                delay_feedback: 5.0,
+                delay_wet: 1.0,
+                reverb_wet: 1.0,
+            };
             let (l, r) = fx.process_stereo(n * 30.0, n * -30.0, &filter, &p);
             assert!(l.is_finite() && r.is_finite() && l.abs() <= 0.97 && r.abs() <= 0.97);
         }

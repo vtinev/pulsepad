@@ -17,8 +17,8 @@ use crate::sampler::{generate_factory_kit, SampleBank, SampleBuffer};
 use crate::scale::{apply_curve, SmallNoteSet};
 use crate::synth::PolySynth;
 use pulsepad_core::{
-    ControllerSnapshot, HapticMode, ModTarget, OutputCommand, PadRole, Preset, SamplerParams,
-    SynthParams, FilterParams, FxParams, PAD_COUNT,
+    ControllerSnapshot, FilterParams, FxParams, HapticMode, ModTarget, OutputCommand, PadRole,
+    Preset, SamplerParams, SynthParams, PAD_COUNT,
 };
 use std::f32::consts::TAU;
 
@@ -31,7 +31,10 @@ const DB_FLOOR: f32 = -120.0;
 
 /// Work handed to the audio thread (build everything off-thread first).
 pub enum EngineCommand {
-    SwapPad { pad: usize, buf: SampleBuffer },
+    SwapPad {
+        pad: usize,
+        buf: SampleBuffer,
+    },
     LoadPreset(Box<Preset>),
     /// Swap parameter values only: NO note flush, pad blocking, synth panic or drone reset.
     /// For live knob edits of the current preset; the old preset is reclaimed off-thread.
@@ -190,7 +193,8 @@ impl AudioEngine {
     /// Compact unsent events, then queue the router's release-all flush behind them.
     fn queue_release_all(&mut self) {
         if self.pending_pos > 0 {
-            self.pending.copy_within(self.pending_pos..self.pending_n, 0);
+            self.pending
+                .copy_within(self.pending_pos..self.pending_n, 0);
             self.pending_n -= self.pending_pos;
             self.pending_pos = 0;
         }
@@ -216,7 +220,11 @@ impl AudioEngine {
         self.silence_voices_state();
         self.drone_enabled = true;
         self.hit_env = 0.0;
-        self.fade_left = if self.preset.mute_internal_audio { self.fade_total } else { 0 };
+        self.fade_left = if self.preset.mute_internal_audio {
+            self.fade_total
+        } else {
+            0
+        };
     }
 
     /// Forget every held synth note (voices are ramped out by `synth.panic()`).
@@ -308,7 +316,11 @@ impl AudioEngine {
         // slots the router also gets nothing (its partial-chord rule assumes it sees the whole
         // buffer); pads then start one block later.
         let queue_left = self.pending_pos < self.pending_n || (mc > 0 && out_midi.len() - mc < 4);
-        let room: &mut [MidiEvent] = if queue_left { &mut [] } else { &mut out_midi[mc..] };
+        let room: &mut [MidiEvent] = if queue_left {
+            &mut []
+        } else {
+            &mut out_midi[mc..]
+        };
         let frame = self.router.process(snap, &self.preset, dt, room);
         mc += frame.midi_count;
         self.last_buttons = if snap.connected { snap.buttons } else { 0 };
@@ -377,11 +389,13 @@ impl AudioEngine {
         let mv = |t: ModTarget| frame.mod_value(t);
         let p = &*self.preset;
         let synth_p = SynthParams {
-            volume: (finite_or(p.synth.volume, 0.7) * (1.0 + mv(ModTarget::Volume))).clamp(0.0, 1.0),
+            volume: (finite_or(p.synth.volume, 0.7) * (1.0 + mv(ModTarget::Volume)))
+                .clamp(0.0, 1.0),
             ..p.synth.clone()
         };
         let filter_p = FilterParams {
-            cutoff_hz: finite_or(p.filter.cutoff_hz, 4000.0) * 2f32.powf(3.0 * mv(ModTarget::FilterCutoff)),
+            cutoff_hz: finite_or(p.filter.cutoff_hz, 4000.0)
+                * 2f32.powf(3.0 * mv(ModTarget::FilterCutoff)),
             resonance: finite_or(p.filter.resonance, 0.2) + 0.5 * mv(ModTarget::FilterResonance),
             drive: finite_or(p.filter.drive, 0.0) + mv(ModTarget::FilterDrive),
             mode: p.filter.mode,
@@ -392,7 +406,8 @@ impl AudioEngine {
             bitcrush_bits: finite_or(p.fx.bitcrush_bits, 16.0) - 12.0 * crush,
             bitcrush_rate: finite_or(p.fx.bitcrush_rate, 1.0) * (1.0 - 0.9 * crush),
             delay_time_s: finite_or(p.fx.delay_time_s, 0.3) * 2f32.powf(mv(ModTarget::DelayTime)),
-            delay_feedback: finite_or(p.fx.delay_feedback, 0.3) + 0.5 * mv(ModTarget::DelayFeedback),
+            delay_feedback: finite_or(p.fx.delay_feedback, 0.3)
+                + 0.5 * mv(ModTarget::DelayFeedback),
             delay_wet: finite_or(p.fx.delay_wet, 0.1) + 0.5 * mv(ModTarget::DelayWet),
             reverb_wet: finite_or(p.fx.reverb_wet, 0.1) + 0.5 * mv(ModTarget::ReverbWet),
         };
@@ -451,7 +466,11 @@ impl AudioEngine {
             out_l[..n].iter_mut().for_each(|s| *s = 0.0);
             out_r[..n].iter_mut().for_each(|s| *s = 0.0);
         }
-        let rms = if n > 0 { (sum_sq / n as f32).sqrt() } else { 0.0 };
+        let rms = if n > 0 {
+            (sum_sq / n as f32).sqrt()
+        } else {
+            0.0
+        };
 
         // Haptics.
         self.sub_env = lp_peak.max(self.sub_env * (-dt / 0.12).exp());
@@ -472,14 +491,18 @@ impl AudioEngine {
         } else {
             0.3 + 0.7 * react
         };
-        let rgb = self.preset.lightbar_rgb.map(|c| (c as f32 * level).round().clamp(0.0, 255.0) as u8);
+        let rgb = self
+            .preset
+            .lightbar_rgb
+            .map(|c| (c as f32 * level).round().clamp(0.0, 255.0) as u8);
 
         EngineTelemetry {
             midi_count: mc,
             midi_dropped: frame.dropped,
             master_rms_db: to_db(rms),
             master_peak_db: to_db(peak),
-            active_voices: (self.synth.active_voices() + self.sampler.active_voices()).min(255) as u8,
+            active_voices: (self.synth.active_voices() + self.sampler.active_voices()).min(255)
+                as u8,
             voice_mask: self.synth.voice_mask(),
             pad_mask: now,
             panic_triggered: frame.panic_triggered,
@@ -509,7 +532,10 @@ mod tests {
         (AudioEngine::new(SR, tx), rx)
     }
     fn snap() -> ControllerSnapshot {
-        ControllerSnapshot { connected: true, ..Default::default() }
+        ControllerSnapshot {
+            connected: true,
+            ..Default::default()
+        }
     }
     struct Out {
         l: Vec<f32>,
@@ -518,15 +544,25 @@ mod tests {
     }
     impl Out {
         fn new() -> Self {
-            Self { l: vec![0.0; BLOCK], r: vec![0.0; BLOCK], midi: vec![MidiEvent::AllNotesOff { ch: 0 }; 256] }
+            Self {
+                l: vec![0.0; BLOCK],
+                r: vec![0.0; BLOCK],
+                midi: vec![MidiEvent::AllNotesOff { ch: 0 }; 256],
+            }
         }
     }
-    fn block(e: &mut AudioEngine, s: &ControllerSnapshot, o: &mut Out) -> (EngineTelemetry, Vec<MidiEvent>) {
+    fn block(
+        e: &mut AudioEngine,
+        s: &ControllerSnapshot,
+        o: &mut Out,
+    ) -> (EngineTelemetry, Vec<MidiEvent>) {
         let t = e.process_block(s, &mut o.l, &mut o.r, &mut o.midi);
         (t, o.midi[..t.midi_count].to_vec())
     }
     fn peak(o: &Out) -> f32 {
-        o.l.iter().chain(o.r.iter()).fold(0.0, |a, x| a.max(x.abs()))
+        o.l.iter()
+            .chain(o.r.iter())
+            .fold(0.0, |a, x| a.max(x.abs()))
     }
 
     #[test]
@@ -549,7 +585,10 @@ mod tests {
             assert_eq!(t.voice_mask, 0);
         }
         assert!(got_on);
-        assert!(rx.pop().is_err(), "muted engine pushes nothing to the FFT tap");
+        assert!(
+            rx.pop().is_err(),
+            "muted engine pushes nothing to the FFT tap"
+        );
     }
 
     #[test]
@@ -582,12 +621,17 @@ mod tests {
         let mut saw_all_off = false;
         for _ in 0..400 {
             let (t, ev) = block(&mut e, &s, &mut o); // still holding
-            saw_all_off |= ev.iter().any(|x| matches!(x, MidiEvent::AllNotesOff { .. }));
+            saw_all_off |= ev
+                .iter()
+                .any(|x| matches!(x, MidiEvent::AllNotesOff { .. }));
             track(&ev);
             assert_eq!(t.pad_mask, 0, "held pads blocked after preset switch");
         }
         assert!(saw_all_off);
-        assert!(on.values().all(|&c| c <= 0), "unbalanced NoteOn/NoteOff: {on:?}");
+        assert!(
+            on.values().all(|&c| c <= 0),
+            "unbalanced NoteOn/NoteOff: {on:?}"
+        );
         // after the de-click ramp and fx tails: nothing sounds
         let (t, _) = block(&mut e, &s, &mut o);
         assert_eq!((t.voice_mask, t.pad_mask, t.active_voices), (0, 0, 0));
@@ -645,15 +689,38 @@ mod tests {
                 s.r2 = rnd().abs() * 2.0;
                 s.imu.pitch = rnd() * 50.0;
                 s.imu.roll = rnd() * 50.0;
-                s.imu.yaw = if i % 70 == 0 { f32::INFINITY } else { rnd() * 50.0 };
+                s.imu.yaw = if i % 70 == 0 {
+                    f32::INFINITY
+                } else {
+                    rnd() * 50.0
+                };
                 s.imu.shake = rnd().abs() * 9.0;
-                s.touch[0] = pulsepad_core::TouchPoint { active: i % 3 != 0, x: rnd(), y: rnd() };
-                s.touch[1] = pulsepad_core::TouchPoint { active: i % 5 != 0, x: rnd(), y: rnd() };
+                s.touch[0] = pulsepad_core::TouchPoint {
+                    active: i % 3 != 0,
+                    x: rnd(),
+                    y: rnd(),
+                };
+                s.touch[1] = pulsepad_core::TouchPoint {
+                    active: i % 5 != 0,
+                    x: rnd(),
+                    y: rnd(),
+                };
                 s.buttons = (rnd().to_bits() ^ (i as u32).wrapping_mul(2654435761)) & 0x1FFFF;
                 let t = e.process_block(&s, &mut o.l, &mut o.r, &mut o.midi);
-                assert!(o.l.iter().chain(&o.r).all(|x| x.is_finite() && x.abs() <= 0.97), "{}", preset.name);
+                assert!(
+                    o.l.iter()
+                        .chain(&o.r)
+                        .all(|x| x.is_finite() && x.abs() <= 0.97),
+                    "{}",
+                    preset.name
+                );
                 assert!(t.master_peak_db.is_finite() && t.master_rms_db.is_finite());
-                assert!(t.master_peak_db <= -0.29, "{} {}", preset.name, t.master_peak_db);
+                assert!(
+                    t.master_peak_db <= -0.29,
+                    "{} {}",
+                    preset.name,
+                    t.master_peak_db
+                );
             }
         }
         // worst case: engine pushed to resonance 0.99, feedback 0.98, crush, all wets
@@ -672,7 +739,11 @@ mod tests {
         s.buttons = 0xFF;
         for _ in 0..400 {
             e.process_block(&s, &mut o.l, &mut o.r, &mut o.midi);
-            assert!(o.l.iter().chain(&o.r).all(|x| x.is_finite() && x.abs() <= 0.97));
+            assert!(o
+                .l
+                .iter()
+                .chain(&o.r)
+                .all(|x| x.is_finite() && x.abs() <= 0.97));
         }
     }
 
@@ -729,18 +800,29 @@ mod tests {
         let mut edited = presets[5].clone();
         edited.filter.cutoff_hz = 1234.0;
         edited.fx.reverb_wet = 0.5;
-        cmd.push(EngineCommand::UpdateParams(Box::new(edited))).ok().unwrap();
+        cmd.push(EngineCommand::UpdateParams(Box::new(edited)))
+            .ok()
+            .unwrap();
         for _ in 0..40 {
             let (t, ev) = block(&mut e, &s, &mut o);
             assert!(
-                !ev.iter().any(|x| matches!(x, MidiEvent::NoteOff { .. } | MidiEvent::AllNotesOff { .. })),
+                !ev.iter().any(|x| matches!(
+                    x,
+                    MidiEvent::NoteOff { .. } | MidiEvent::AllNotesOff { .. }
+                )),
                 "no flush on param update: {ev:?}"
             );
             assert_ne!(t.pad_mask, 0, "pad must not be blocked");
-            assert!(t.active_voices > 0 && peak(&o) > 0.01, "notes keep sounding");
+            assert!(
+                t.active_voices > 0 && peak(&o) > 0.01,
+                "notes keep sounding"
+            );
         }
         assert_eq!(e.preset().filter.cutoff_hz, 1234.0);
-        assert!(matches!(reclaim.pop(), Ok(Reclaimed::Preset(_))), "old preset reclaimed off-thread");
+        assert!(
+            matches!(reclaim.pop(), Ok(Reclaimed::Preset(_))),
+            "old preset reclaimed off-thread"
+        );
     }
 
     #[test]
@@ -750,8 +832,14 @@ mod tests {
         let mut reclaim = e.reclaim_consumer().unwrap();
         assert!(e.command_producer().is_none());
         let buf = crate::SampleBuffer::new(vec![0.5; 1000], 48_000, 1, "custom");
-        cmd.push(EngineCommand::SwapPad { pad: 2, buf }).ok().unwrap();
-        cmd.push(EngineCommand::LoadPreset(Box::new(factory_presets()[4].clone()))).ok().unwrap();
+        cmd.push(EngineCommand::SwapPad { pad: 2, buf })
+            .ok()
+            .unwrap();
+        cmd.push(EngineCommand::LoadPreset(Box::new(
+            factory_presets()[4].clone(),
+        )))
+        .ok()
+        .unwrap();
         let mut o = Out::new();
         block(&mut e, &snap(), &mut o);
         assert_eq!(e.preset().name, factory_presets()[4].name);
@@ -767,7 +855,12 @@ mod tests {
         }
         assert_eq!(kinds, (1, 1));
         // invalid pad index comes straight back through the ring too
-        cmd.push(EngineCommand::SwapPad { pad: 99, buf: crate::SampleBuffer::empty() }).ok().unwrap();
+        cmd.push(EngineCommand::SwapPad {
+            pad: 99,
+            buf: crate::SampleBuffer::empty(),
+        })
+        .ok()
+        .unwrap();
         block(&mut e, &snap(), &mut o);
         assert!(matches!(reclaim.pop(), Ok(Reclaimed::Sample(_))));
     }
@@ -865,7 +958,13 @@ mod tests {
         let mut cmd = e.command_producer().unwrap();
         let _reclaim = e.reclaim_consumer().unwrap();
         let mut o = Out::new();
-        let boxes: Vec<Box<Preset>> = presets.iter().cloned().cycle().take(14).map(Box::new).collect();
+        let boxes: Vec<Box<Preset>> = presets
+            .iter()
+            .cloned()
+            .cycle()
+            .take(14)
+            .map(Box::new)
+            .collect();
         let mut boxes = boxes.into_iter();
         let mut s = snap();
         s.rx = 0.7;
@@ -963,7 +1062,9 @@ mod tests {
             events.extend(ev);
         }
         assert!(
-            events.iter().any(|x| matches!(x, MidiEvent::AllNotesOff { .. })),
+            events
+                .iter()
+                .any(|x| matches!(x, MidiEvent::AllNotesOff { .. })),
             "notes released: {events:?}"
         );
         for _ in 0..300 {
@@ -994,7 +1095,10 @@ mod tests {
         for _ in 0..80 {
             t = block(&mut e, &s, &mut o).0;
         }
-        assert_eq!(t.active_voices, 4, "Square's 4 chord tones must keep sounding");
+        assert_eq!(
+            t.active_voices, 4,
+            "Square's 4 chord tones must keep sounding"
+        );
         s.set_button(ControlId::Square, false);
         for _ in 0..80 {
             t = block(&mut e, &s, &mut o).0;
@@ -1047,9 +1151,14 @@ mod tests {
             log.extend_from_slice(&tiny[..t.midi_count]);
             masks.push(t.pad_mask);
         }
-        let first_on = log.iter().position(|x| matches!(x, MidiEvent::NoteOn { .. }));
+        let first_on = log
+            .iter()
+            .position(|x| matches!(x, MidiEvent::NoteOn { .. }));
         // The flush (NoteOffs + AllNotesOff) completes before the first NoteOn of the new press.
-        let all_off = log.iter().position(|x| matches!(x, MidiEvent::AllNotesOff { .. })).unwrap();
+        let all_off = log
+            .iter()
+            .position(|x| matches!(x, MidiEvent::AllNotesOff { .. }))
+            .unwrap();
         assert!(first_on.is_some_and(|f| f > all_off), "{log:?}");
         let mut bal = std::collections::HashMap::<u8, i32>::new();
         for x in pre.iter().chain(&log) {

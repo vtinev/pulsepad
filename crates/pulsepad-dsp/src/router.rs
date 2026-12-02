@@ -378,7 +378,11 @@ impl ControlRouter {
     /// A NoteOn is sent only for notes that are not already sounding (another pad holds
     /// them), so the MIDI stream stays balanced: one NoteOn / one NoteOff per note.
     fn start_pad(&mut self, i: usize, set: SmallNoteSet, vel: f32, out: &mut Out) {
-        let need = set.as_slice().iter().filter(|&&n| !self.is_active(n)).count();
+        let need = set
+            .as_slice()
+            .iter()
+            .filter(|&&n| !self.is_active(n))
+            .count();
         let room = out.buf.len() - out.n;
         let mut allow = if room >= need {
             need
@@ -506,7 +510,9 @@ impl ControlRouter {
         // Continuous controller output for every target (see `mod_target_cc`). Sent only when
         // the value changed; always leaves one slot free so a pending AllNotesOff still fits.
         for t in MIDI_TARGETS {
-            let Some(i) = mod_target_index(t) else { continue };
+            let Some(i) = mod_target_index(t) else {
+                continue;
+            };
             let v = midi_wire_value(t, mod_values[i]);
             let changed = if t == ModTarget::Pitch {
                 (v - self.last_sent[i]).abs() > 0.002
@@ -517,7 +523,11 @@ impl ControlRouter {
                 continue;
             }
             let ev = match mod_target_cc(t) {
-                Some(cc) => MidiEvent::ControlChange { ch: CH, cc, value: v },
+                Some(cc) => MidiEvent::ControlChange {
+                    ch: CH,
+                    cc,
+                    value: v,
+                },
                 Option::None => MidiEvent::PitchBend { ch: CH, value: v },
             };
             if out.push(ev) {
@@ -551,7 +561,12 @@ mod tests {
 
     fn drive(slot_target: ModTarget, src: ModSource, set: impl Fn(&mut ControllerSnapshot, f32)) {
         let mut p = Preset::default();
-        p.mod_slots = vec![ModSlot { enabled: true, source: src, target: slot_target, depth: 1.0 }];
+        p.mod_slots = vec![ModSlot {
+            enabled: true,
+            source: src,
+            target: slot_target,
+            depth: 1.0,
+        }];
         let mut r = ControlRouter::new();
         let mut b = buf();
         let mut s = snap();
@@ -564,7 +579,14 @@ mod tests {
         let want_cc = mod_target_cc(slot_target);
         let last = got.last().copied();
         match (want_cc, last) {
-            (Some(cc), Some(MidiEvent::ControlChange { ch: 0, cc: c, value })) => {
+            (
+                Some(cc),
+                Some(MidiEvent::ControlChange {
+                    ch: 0,
+                    cc: c,
+                    value,
+                }),
+            ) => {
                 assert_eq!(c, cc, "{slot_target:?}");
                 assert!(value > 0.95, "{slot_target:?} {value}");
             }
@@ -574,7 +596,11 @@ mod tests {
         assert!(got.iter().all(|e| !matches!(e, MidiEvent::NoteOn { .. })));
         // unchanged input -> nothing more
         for _ in 0..50 {
-            assert_eq!(r.process(&s, &p, 0.0026, &mut b).midi_count, 0, "{slot_target:?}");
+            assert_eq!(
+                r.process(&s, &p, 0.0026, &mut b).midi_count,
+                0,
+                "{slot_target:?}"
+            );
         }
     }
 
@@ -619,7 +645,8 @@ mod tests {
         }
         for cc in [7u8, 17] {
             assert!(
-                got.iter().any(|e| matches!(e, MidiEvent::ControlChange { cc: c, .. } if *c == cc)),
+                got.iter()
+                    .any(|e| matches!(e, MidiEvent::ControlChange { cc: c, .. } if *c == cc)),
                 "CC{cc} missing in {got:?}"
             );
         }
@@ -628,7 +655,12 @@ mod tests {
     #[test]
     fn nan_modulation_input_emits_no_midi() {
         let mut p = Preset::default();
-        p.mod_slots = vec![ModSlot { enabled: true, source: ModSource::L2, target: ModTarget::Pan, depth: f32::NAN }];
+        p.mod_slots = vec![ModSlot {
+            enabled: true,
+            source: ModSource::L2,
+            target: ModTarget::Pan,
+            depth: f32::NAN,
+        }];
         let mut r = ControlRouter::new();
         let mut b = buf();
         let mut s = snap();
@@ -857,8 +889,12 @@ mod tests {
 
     fn count(ev: &[MidiEvent]) -> (usize, usize) {
         (
-            ev.iter().filter(|e| matches!(e, MidiEvent::NoteOn { .. })).count(),
-            ev.iter().filter(|e| matches!(e, MidiEvent::NoteOff { .. })).count(),
+            ev.iter()
+                .filter(|e| matches!(e, MidiEvent::NoteOn { .. }))
+                .count(),
+            ev.iter()
+                .filter(|e| matches!(e, MidiEvent::NoteOff { .. }))
+                .count(),
         )
     }
 
@@ -1012,7 +1048,9 @@ mod tests {
         let p = chord_preset();
         let mut s = snap();
         let mut bal = std::collections::HashMap::<u8, i32>::new();
-        let step = |r: &mut ControlRouter, s: &ControllerSnapshot, bal: &mut std::collections::HashMap<u8, i32>| {
+        let step = |r: &mut ControlRouter,
+                    s: &ControllerSnapshot,
+                    bal: &mut std::collections::HashMap<u8, i32>| {
             let mut tiny = [MidiEvent::AllNotesOff { ch: 0 }; 2];
             let f = r.process(s, &p, 0.0026, &mut tiny);
             for e in &tiny[..f.midi_count] {

@@ -65,7 +65,8 @@ impl Drop for HostApp {
     /// last client is gone, so give it a moment to write the default output to the device.
     fn drop(&mut self) {
         self.ui_client.claim_focus();
-        self.ui_client.set_output(pulsepad_core::OutputCommand::default());
+        self.ui_client
+            .set_output(pulsepad_core::OutputCommand::default());
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
 }
@@ -422,9 +423,7 @@ impl HostApp {
         v.pad_sample_names = self
             .pad_paths
             .iter()
-            .filter_map(|(p, path)| {
-                Some((*p, path.file_stem()?.to_string_lossy().into_owned()))
-            })
+            .filter_map(|(p, path)| Some((*p, path.file_stem()?.to_string_lossy().into_owned())))
             .collect();
         v.focus_claimed = self.ui_client.has_focus();
         v.permission_hint = self.ui_client.permission_hint();
@@ -901,8 +900,16 @@ mod tests {
     fn panic_action_queues_engine_panic_not_load_preset() {
         let mut r = rig("panicq", ControllerSnapshot::default());
         r.app.handle_action(UiAction::Panic);
-        assert!(r.app.pending.iter().any(|c| matches!(c, EngineCommand::Panic)));
-        assert!(!r.app.pending.iter().any(|c| matches!(c, EngineCommand::LoadPreset(_))));
+        assert!(r
+            .app
+            .pending
+            .iter()
+            .any(|c| matches!(c, EngineCommand::Panic)));
+        assert!(!r
+            .app
+            .pending
+            .iter()
+            .any(|c| matches!(c, EngineCommand::LoadPreset(_))));
         let _ = std::fs::remove_dir_all(&r.dir);
     }
 

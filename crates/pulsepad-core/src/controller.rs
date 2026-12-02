@@ -134,7 +134,8 @@ impl ControllerSnapshot {
     }
 
     pub fn button(&self, id: ControlId) -> bool {
-        id.button_bit().is_some_and(|b| self.buttons & (1 << b) != 0)
+        id.button_bit()
+            .is_some_and(|b| self.buttons & (1 << b) != 0)
     }
 }
 
@@ -142,9 +143,20 @@ impl ControllerSnapshot {
 pub enum TriggerProfile {
     #[default]
     Off,
-    Spring { start: f32, force: f32 },
-    Detent { start: f32, end: f32, force: f32 },
-    Buzz { start: f32, frequency_hz: u8, force: f32 },
+    Spring {
+        start: f32,
+        force: f32,
+    },
+    Detent {
+        start: f32,
+        end: f32,
+        force: f32,
+    },
+    Buzz {
+        start: f32,
+        frequency_hz: u8,
+        force: f32,
+    },
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
@@ -161,5 +173,7 @@ pub struct OutputCommand {
 pub enum PermissionHint {
     #[default]
     None,
-    UdevRequired { udev_command: &'static str },
+    UdevRequired {
+        udev_command: &'static str,
+    },
 }

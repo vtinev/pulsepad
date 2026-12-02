@@ -68,7 +68,13 @@ pub struct FilterParams {
 }
 impl Default for FilterParams {
     fn default() -> Self {
-        Self { cutoff_hz: 4000.0, resonance: 0.2, drive: 0.0, mode: FilterMode::LowPass, slope_24db: false }
+        Self {
+            cutoff_hz: 4000.0,
+            resonance: 0.2,
+            drive: 0.0,
+            mode: FilterMode::LowPass,
+            slope_24db: false,
+        }
     }
 }
 
@@ -80,7 +86,11 @@ pub struct SamplerParams {
 }
 impl Default for SamplerParams {
     fn default() -> Self {
-        Self { sample_path: None, start: 0.0, pitch_semitones: 0.0 }
+        Self {
+            sample_path: None,
+            start: 0.0,
+            pitch_semitones: 0.0,
+        }
     }
 }
 
@@ -98,7 +108,14 @@ pub struct FxParams {
 }
 impl Default for FxParams {
     fn default() -> Self {
-        Self { bitcrush_bits: 16.0, bitcrush_rate: 1.0, delay_time_s: 0.35, delay_feedback: 0.3, delay_wet: 0.1, reverb_wet: 0.1 }
+        Self {
+            bitcrush_bits: 16.0,
+            bitcrush_rate: 1.0,
+            delay_time_s: 0.35,
+            delay_feedback: 0.3,
+            delay_wet: 0.1,
+            reverb_wet: 0.1,
+        }
     }
 }
 
@@ -186,7 +203,11 @@ pub struct Preset {
 }
 
 pub fn default_pad(i: usize) -> PadConfig {
-    PadConfig { midi_note: 36u8.saturating_add(i as u8), curve: CurveKind::Linear, role: PadRole::Synth }
+    PadConfig {
+        midi_note: 36u8.saturating_add(i as u8),
+        curve: CurveKind::Linear,
+        role: PadRole::Synth,
+    }
 }
 
 impl Preset {
@@ -291,10 +312,25 @@ mod tests {
     #[test]
     fn button_bits_are_distinct_and_settable() {
         let mut s = ControllerSnapshot::default();
-        let ids = [ControlId::Cross, ControlId::Circle, ControlId::Square, ControlId::Triangle,
-            ControlId::DpadUp, ControlId::DpadDown, ControlId::DpadLeft, ControlId::DpadRight,
-            ControlId::L1, ControlId::R1, ControlId::L3, ControlId::R3, ControlId::Create,
-            ControlId::Options, ControlId::Ps, ControlId::Mute, ControlId::TouchClick];
+        let ids = [
+            ControlId::Cross,
+            ControlId::Circle,
+            ControlId::Square,
+            ControlId::Triangle,
+            ControlId::DpadUp,
+            ControlId::DpadDown,
+            ControlId::DpadLeft,
+            ControlId::DpadRight,
+            ControlId::L1,
+            ControlId::R1,
+            ControlId::L3,
+            ControlId::R3,
+            ControlId::Create,
+            ControlId::Options,
+            ControlId::Ps,
+            ControlId::Mute,
+            ControlId::TouchClick,
+        ];
         for (i, id) in ids.iter().enumerate() {
             s.set_button(*id, true);
             assert_eq!(s.buttons.count_ones() as usize, i + 1);

@@ -14,7 +14,12 @@ fn slots(list: &[(ModSource, ModTarget, f32)]) -> Vec<ModSlot> {
     let mut v: Vec<ModSlot> = list
         .iter()
         .take(MOD_SLOT_COUNT)
-        .map(|&(source, target, depth)| ModSlot { enabled: true, source, target, depth })
+        .map(|&(source, target, depth)| ModSlot {
+            enabled: true,
+            source,
+            target,
+            depth,
+        })
         .collect();
     v.resize(MOD_SLOT_COUNT, ModSlot::default());
     v
@@ -22,7 +27,11 @@ fn slots(list: &[(ModSource, ModTarget, f32)]) -> Vec<ModSlot> {
 
 fn pads(notes: [u8; PAD_COUNT], roles: [PadRole; PAD_COUNT]) -> Vec<PadConfig> {
     (0..PAD_COUNT)
-        .map(|i| PadConfig { midi_note: notes[i], curve: CurveKind::Linear, role: roles[i] })
+        .map(|i| PadConfig {
+            midi_note: notes[i],
+            curve: CurveKind::Linear,
+            role: roles[i],
+        })
         .collect()
 }
 
@@ -52,8 +61,20 @@ pub fn factory_presets() -> Vec<Preset> {
                 volume: 0.8,
                 ..SynthParams::default()
             },
-            filter: FilterParams { cutoff_hz: 700.0, resonance: 0.35, drive: 0.3, mode: FilterMode::LowPass, slope_24db: true },
-            fx: FxParams { delay_time_s: 0.375, delay_feedback: 0.45, delay_wet: 0.25, reverb_wet: 0.25, ..FxParams::default() },
+            filter: FilterParams {
+                cutoff_hz: 700.0,
+                resonance: 0.35,
+                drive: 0.3,
+                mode: FilterMode::LowPass,
+                slope_24db: true,
+            },
+            fx: FxParams {
+                delay_time_s: 0.375,
+                delay_feedback: 0.45,
+                delay_wet: 0.25,
+                reverb_wet: 0.25,
+                ..FxParams::default()
+            },
             mod_slots: slots(&[
                 (Src::L2, Tgt::FilterCutoff, 0.9),
                 (Src::Touch1X, Tgt::DelayFeedback, 0.6),
@@ -61,7 +82,10 @@ pub fn factory_presets() -> Vec<Preset> {
                 (Src::GyroPitch, Tgt::ReverbWet, 0.7),
             ]),
             pads: pads([36, 37, 38, 39, 33, 36, 38, 40], [S, S, S, S, Y, Y, Y, Y]),
-            l2_trigger: TriggerProfile::Spring { start: 0.2, force: 0.8 },
+            l2_trigger: TriggerProfile::Spring {
+                start: 0.2,
+                force: 0.8,
+            },
             lightbar_rgb: [110, 60, 220],
             ..base.clone()
         },
@@ -81,15 +105,29 @@ pub fn factory_presets() -> Vec<Preset> {
                 volume: 0.75,
                 ..SynthParams::default()
             },
-            filter: FilterParams { cutoff_hz: 3500.0, resonance: 0.15, drive: 0.2, ..FilterParams::default() },
-            fx: FxParams { delay_time_s: 0.4, delay_feedback: 0.35, delay_wet: 0.15, reverb_wet: 0.3, ..FxParams::default() },
+            filter: FilterParams {
+                cutoff_hz: 3500.0,
+                resonance: 0.15,
+                drive: 0.2,
+                ..FilterParams::default()
+            },
+            fx: FxParams {
+                delay_time_s: 0.4,
+                delay_feedback: 0.35,
+                delay_wet: 0.15,
+                reverb_wet: 0.3,
+                ..FxParams::default()
+            },
             mod_slots: slots(&[
                 (Src::R2, Tgt::FilterDrive, 0.6),
                 (Src::R2, Tgt::Bitcrush, 0.25),
                 (Src::GyroRoll, Tgt::Pan, 0.8),
             ]),
             pads: pads([36, 37, 38, 39, 0, 0, 0, 0], [S, S, S, S, Y, Y, Y, Y]),
-            r2_trigger: TriggerProfile::Spring { start: 0.3, force: 0.4 },
+            r2_trigger: TriggerProfile::Spring {
+                start: 0.3,
+                force: 0.4,
+            },
             lightbar_rgb: [230, 150, 60],
             ..base.clone()
         },
@@ -109,8 +147,19 @@ pub fn factory_presets() -> Vec<Preset> {
                 volume: 0.7,
                 ..SynthParams::default()
             },
-            filter: FilterParams { cutoff_hz: 900.0, resonance: 0.4, mode: FilterMode::BandPass, ..FilterParams::default() },
-            fx: FxParams { delay_time_s: 0.5, delay_feedback: 0.55, delay_wet: 0.35, reverb_wet: 0.6, ..FxParams::default() },
+            filter: FilterParams {
+                cutoff_hz: 900.0,
+                resonance: 0.4,
+                mode: FilterMode::BandPass,
+                ..FilterParams::default()
+            },
+            fx: FxParams {
+                delay_time_s: 0.5,
+                delay_feedback: 0.55,
+                delay_wet: 0.35,
+                reverb_wet: 0.6,
+                ..FxParams::default()
+            },
             mod_slots: slots(&[
                 (Src::Touch1Y, Tgt::Pitch, 0.5),
                 (Src::Touch1X, Tgt::FilterCutoff, 0.4),
@@ -130,8 +179,19 @@ pub fn factory_presets() -> Vec<Preset> {
             root_note: 36,
             scale: ScaleKind::Chromatic,
             haptics: HapticMode::PadHits,
-            filter: FilterParams { cutoff_hz: 14_000.0, resonance: 0.15, drive: 0.25, ..FilterParams::default() },
-            fx: FxParams { delay_time_s: 0.12, delay_feedback: 0.55, delay_wet: 0.2, reverb_wet: 0.1, ..FxParams::default() },
+            filter: FilterParams {
+                cutoff_hz: 14_000.0,
+                resonance: 0.15,
+                drive: 0.25,
+                ..FilterParams::default()
+            },
+            fx: FxParams {
+                delay_time_s: 0.12,
+                delay_feedback: 0.55,
+                delay_wet: 0.2,
+                reverb_wet: 0.1,
+                ..FxParams::default()
+            },
             mod_slots: slots(&[
                 (Src::Touch1X, Tgt::Bitcrush, 0.8),
                 (Src::Touch1Y, Tgt::SamplerPitch, 0.6),
@@ -140,7 +200,11 @@ pub fn factory_presets() -> Vec<Preset> {
                 (Src::R2, Tgt::Bitcrush, 0.9),
             ]),
             pads: pads([36, 37, 38, 39, 40, 41, 42, 43], [S; 8]),
-            r2_trigger: TriggerProfile::Detent { start: 0.55, end: 0.65, force: 0.9 },
+            r2_trigger: TriggerProfile::Detent {
+                start: 0.55,
+                end: 0.65,
+                force: 0.9,
+            },
             lightbar_rgb: [255, 40, 90],
             ..base.clone()
         },
@@ -161,8 +225,20 @@ pub fn factory_presets() -> Vec<Preset> {
                 volume: 0.8,
                 ..SynthParams::default()
             },
-            filter: FilterParams { cutoff_hz: 600.0, resonance: 0.8, drive: 0.5, mode: FilterMode::LowPass, slope_24db: true },
-            fx: FxParams { delay_time_s: 0.19, delay_feedback: 0.3, delay_wet: 0.15, reverb_wet: 0.1, ..FxParams::default() },
+            filter: FilterParams {
+                cutoff_hz: 600.0,
+                resonance: 0.8,
+                drive: 0.5,
+                mode: FilterMode::LowPass,
+                slope_24db: true,
+            },
+            fx: FxParams {
+                delay_time_s: 0.19,
+                delay_feedback: 0.3,
+                delay_wet: 0.15,
+                reverb_wet: 0.1,
+                ..FxParams::default()
+            },
             mod_slots: slots(&[
                 (Src::LeftStickX, Tgt::FilterCutoff, 0.9),
                 (Src::LeftStickY, Tgt::FilterResonance, 0.2),
@@ -190,8 +266,18 @@ pub fn factory_presets() -> Vec<Preset> {
                 volume: 0.7,
                 ..SynthParams::default()
             },
-            filter: FilterParams { cutoff_hz: 5500.0, resonance: 0.2, ..FilterParams::default() },
-            fx: FxParams { delay_time_s: 0.45, delay_feedback: 0.4, delay_wet: 0.2, reverb_wet: 0.55, ..FxParams::default() },
+            filter: FilterParams {
+                cutoff_hz: 5500.0,
+                resonance: 0.2,
+                ..FilterParams::default()
+            },
+            fx: FxParams {
+                delay_time_s: 0.45,
+                delay_feedback: 0.4,
+                delay_wet: 0.2,
+                reverb_wet: 0.55,
+                ..FxParams::default()
+            },
             mod_slots: slots(&[
                 (Src::L2, Tgt::Volume, 0.5),
                 (Src::R2, Tgt::ReverbWet, 0.4),
@@ -199,8 +285,14 @@ pub fn factory_presets() -> Vec<Preset> {
                 (Src::GyroRoll, Tgt::Pan, 0.4),
             ]),
             pads: pads([60, 62, 64, 65, 67, 69, 71, 72], [Y; 8]),
-            l2_trigger: TriggerProfile::Spring { start: 0.15, force: 0.25 },
-            r2_trigger: TriggerProfile::Spring { start: 0.15, force: 0.25 },
+            l2_trigger: TriggerProfile::Spring {
+                start: 0.15,
+                force: 0.25,
+            },
+            r2_trigger: TriggerProfile::Spring {
+                start: 0.15,
+                force: 0.25,
+            },
             lightbar_rgb: [255, 150, 20],
             lightbar_breathe: true,
             ..base.clone()
@@ -274,7 +366,10 @@ impl PresetStore {
         let mut paths: Vec<PathBuf> = rd
             .filter_map(Result::ok)
             .map(|e| e.path())
-            .filter(|p| p.is_file() && matches!(p.extension().and_then(|e| e.to_str()), Some("ron" | "json")))
+            .filter(|p| {
+                p.is_file()
+                    && matches!(p.extension().and_then(|e| e.to_str()), Some("ron" | "json"))
+            })
             .collect();
         paths.sort();
         let mut out = Vec::new();
@@ -306,7 +401,9 @@ mod tests {
     use std::path::PathBuf;
 
     fn tmp(name: &str) -> PathBuf {
-        let d = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/test-tmp").join(name);
+        let d = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-tmp")
+            .join(name);
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d
@@ -342,7 +439,11 @@ mod tests {
             assert!(p.has_valid_lengths(), "{}", p.name);
             let s = ron::to_string(p).unwrap();
             assert_eq!(&ron::from_str::<Preset>(&s).unwrap(), p, "{}", p.name);
-            assert!(p.mod_slots.iter().any(|m: &ModSlot| m.enabled), "{}", p.name);
+            assert!(
+                p.mod_slots.iter().any(|m: &ModSlot| m.enabled),
+                "{}",
+                p.name
+            );
         }
         for i in 0..7 {
             for j in i + 1..7 {
@@ -354,7 +455,10 @@ mod tests {
         assert_eq!(presets[1].scale, ScaleKind::Chord9th);
         assert!(presets[5].lightbar_breathe);
         assert!(presets[2].drone_note.is_some());
-        assert_eq!(presets[4].haptics, pulsepad_core::HapticMode::SubBassFollower);
+        assert_eq!(
+            presets[4].haptics,
+            pulsepad_core::HapticMode::SubBassFollower
+        );
     }
 
     #[test]
@@ -375,11 +479,17 @@ mod tests {
         fs::write(dir.join("bad.ron"), "(((not ron").unwrap();
         fs::write(dir.join("empty.ron"), "").unwrap();
         fs::write(dir.join("notes.txt"), "ignore me").unwrap();
-        let mut short = Preset { name: "short".into(), ..Preset::default() };
+        let mut short = Preset {
+            name: "short".into(),
+            ..Preset::default()
+        };
         short.mod_slots.truncate(2);
         short.pads.truncate(3);
         fs::write(dir.join("short.ron"), ron::to_string(&short).unwrap()).unwrap();
-        let mut long = Preset { name: "long".into(), ..Preset::default() };
+        let mut long = Preset {
+            name: "long".into(),
+            ..Preset::default()
+        };
         long.mod_slots.resize(40, ModSlot::default());
         long.pads.resize(30, long.pads[0].clone());
         fs::write(dir.join("long.ron"), ron::to_string(&long).unwrap()).unwrap();

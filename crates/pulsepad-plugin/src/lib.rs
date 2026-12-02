@@ -473,7 +473,11 @@ mod tests {
         handle_action(&r.shared, &mut DirectWriter, UiAction::Panic);
         r.run(2);
         assert_eq!(r.worker.panics_sent(), 1);
-        assert_eq!(r.worker.sent_counts().1, before.1, "no LoadPreset for Panic");
+        assert_eq!(
+            r.worker.sent_counts().1,
+            before.1,
+            "no LoadPreset for Panic"
+        );
     }
 
     #[test]

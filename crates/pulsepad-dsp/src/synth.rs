@@ -216,7 +216,8 @@ impl PolySynth {
         let morph = finite_or(params.wave_morph, 0.0).clamp(0.0, 3.0);
         let decay = finite_or(params.decay_s, 0.1).clamp(0.001, 10.0);
         let sustain = finite_or(params.sustain, 0.8).clamp(0.0, 1.0);
-        let detune = 2f32.powf(finite_or(params.unison_detune_cents, 0.0).clamp(0.0, 50.0) / 1200.0);
+        let detune =
+            2f32.powf(finite_or(params.unison_detune_cents, 0.0).clamp(0.0, 50.0) / 1200.0);
         let sub = finite_or(params.sub_level, 0.0).clamp(0.0, 1.0);
         let ratio = self.pitch_ratio;
         let (mut l, mut r) = (0.0f32, 0.0f32);
@@ -389,12 +390,25 @@ mod tests {
             }
             rms
         };
-        let base = SynthParams { sub_level: 0.0, sustain: 0.8, ..SynthParams::default() };
-        let low_sustain = SynthParams { sustain: 0.1, ..base.clone() };
+        let base = SynthParams {
+            sub_level: 0.0,
+            sustain: 0.8,
+            ..SynthParams::default()
+        };
+        let low_sustain = SynthParams {
+            sustain: 0.1,
+            ..base.clone()
+        };
         assert!(run(&low_sustain) < run(&base) * 0.5);
-        let sub = SynthParams { sub_level: 1.0, ..base.clone() };
+        let sub = SynthParams {
+            sub_level: 1.0,
+            ..base.clone()
+        };
         assert!((run(&sub) - run(&base)).abs() > 1e-3);
-        let fm = SynthParams { wave_morph: 3.0, ..base.clone() };
+        let fm = SynthParams {
+            wave_morph: 3.0,
+            ..base.clone()
+        };
         assert!((run(&fm) - run(&base)).abs() > 1e-3);
     }
 }
