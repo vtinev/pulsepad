@@ -39,8 +39,8 @@ impl ImuFusion {
         let acc_pitch = a[1].atan2((a[0] * a[0] + a[2] * a[2]).sqrt());
 
         self.pitch = ALPHA * (self.pitch + g[0] * dt) + (1.0 - ALPHA) * acc_pitch;
-        self.roll = ALPHA * (self.roll + g[2] * dt) + (1.0 - ALPHA) * acc_roll;
-        self.yaw += g[1] * dt;
+        self.roll = ALPHA * (self.roll + g[1] * dt) + (1.0 - ALPHA) * acc_roll;
+        self.yaw += g[2] * dt;
         let pi = std::f32::consts::PI;
         if self.yaw > pi {
             self.yaw -= 2.0 * pi;
@@ -87,6 +87,18 @@ mod tests {
         imu.recenter();
         let zeroed = imu.update([0.0, 0.0, 0.0], [0.5, 0.0, 0.866], 0.004);
         assert!(zeroed.roll.abs() < 0.02);
+    }
+
+    #[test]
+    fn gyro_about_y_drives_roll_not_pitch_or_yaw() {
+        let mut imu = ImuFusion::new();
+        let mut st = ImuState::default();
+        for _ in 0..10 {
+            st = imu.update([0.0, 1.0, 0.0], [0.0, 0.0, 1.0], 0.004);
+        }
+        assert!(st.roll > 0.02, "roll {}", st.roll);
+        assert!(st.pitch.abs() < 1e-6);
+        assert!(st.yaw.abs() < 1e-6);
     }
 
     #[test]

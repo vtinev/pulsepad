@@ -81,7 +81,7 @@ fn decode(p: &[u8]) -> RawDualSenseInput {
     snap.set_button(ControlId::Mute, b10 & 0x04 != 0);
 
     let level = (p[53] & 0x0F).min(10) as u32;
-    let gyro = [16, 18, 20].map(|i| i16_at(p, i) as f32 / 1024.0);
+    let gyro = [16, 18, 20].map(|i| i16_at(p, i) as f32 / 1024.0 * (std::f32::consts::PI / 180.0));
     let accel = [22, 24, 26].map(|i| i16_at(p, i) as f32 / 8192.0);
     RawDualSenseInput {
         lx: stick(p[1]),
@@ -291,6 +291,15 @@ mod tests {
         assert_eq!(actual, expected);
         assert_eq!(pkt[24], 0x01); // left trigger spring mode (usb 22 + 2)
         assert_eq!(pkt[13], 0x05); // right trigger off
+    }
+
+    #[test]
+    fn gyro_is_converted_to_rad_per_s() {
+        let mut buf = [0u8; 64];
+        buf[0] = 0x01;
+        buf[16..18].copy_from_slice(&1024i16.to_le_bytes()); // 1 deg/s
+        let raw = parse_usb_report_01(&buf).unwrap();
+        assert!((raw.gyro[0] - 0.017453).abs() < 1e-4);
     }
 
     #[test]
