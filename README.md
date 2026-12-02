@@ -3,8 +3,8 @@
 PulsePad turns a game controller (primarily the Sony DualSense) into a MIDI-generating
 instrument with a built-in synth, sampler and FX. It runs as a standalone desktop app and as a
 CLAP / VST3 plugin. Pads, sticks, triggers, gyro and touchpad are mapped to notes, CCs, pitch
-bend, channel pressure and a 16-slot modulation matrix; the DualSense lightbar, rumble and
-adaptive triggers answer back.
+bend and a 16-slot modulation matrix (every mod target has a fixed MIDI CC, see "MIDI output");
+the DualSense lightbar, rumble and adaptive triggers answer back.
 
 Workspace layout:
 
@@ -94,8 +94,8 @@ Host notes:
 
 Plugin behaviour:
 
-* Audio: stereo output, no inputs. MIDI: notes, CCs, pitch bend and channel pressure out; CLAP
-  hosts additionally get note expressions. No MIDI input; the controller is the input.
+* Audio: stereo output, no inputs. MIDI out: notes, the CCs / pitch bend listed under "MIDI
+  output", and CC123 on panic. No MIDI input; the controller is the input.
 * Synth / filter / sampler / FX knobs and the 16 modulation slots (enable, depth, source,
   target) are host-automatable parameters. Curves, trigger profiles, pad configuration and
   pad samples are saved in the host project (`preset_state`). A pad WAV smaller than 2 MB is
@@ -103,11 +103,30 @@ Plugin behaviour:
   restores without the original file. Larger WAVs (or ones over the total) are stored as path
   plus content hash; if the file moved or changed, the editor shows a "missing WAV" status and
   that pad keeps the factory sample.
-* Output events: notes, CCs, pitch bend and channel pressure are produced today. The output
-  mapping also supports CLAP note expressions, but the router does not generate them yet.
+* Output events actually generated today: notes, the CCs / pitch bend below, and CC123 (all
+  notes off) on panic. Channel pressure and CLAP note expressions are supported by the output
+  encoders but nothing in the router produces them yet.
 * Several instances share one controller. The instance whose editor you last clicked holds
   "output focus" and is the only one that drives the controller's lightbar / rumble / triggers.
 * The editor window defaults to 1120 x 700.
+
+## MIDI output
+
+All MIDI is on channel 1. Every modulation-matrix target has a fixed message, sent only when
+the (smoothed) value changes by at least one 7-bit step (pitch bend: 0.002):
+
+| Target | Message | Target | Message |
+| --- | --- | --- | --- |
+| Pitch | Pitch bend | Reverb wet | CC 91 |
+| Volume | CC 7 | Delay wet | CC 94 |
+| Pan (centred) | CC 10 | Filter drive | CC 16 |
+| Filter resonance | CC 71 | Bitcrush | CC 17 |
+| Filter cutoff | CC 74 | Delay feedback | CC 18 |
+| Delay time | CC 19 | Sampler start / pitch | CC 20 / CC 21 |
+
+CC values are the modulation value clamped to 0..1 (Pan: -1..1 mapped to 0..127). Pads send
+note on / off; the Options + Create chord and the UI Panic button send note-offs and CC123.
+Not produced: 14-bit CCs, channel pressure, CLAP note expressions.
 
 ## Controller support
 
@@ -118,15 +137,23 @@ Plugin behaviour:
 
 ## Known limitations
 
-* The OS-facing backends (`hidapi`, `gilrs`, `cpal`, `midir`) and the plugin editor have only
-  been type-checked / unit-tested against fakes on the development machine, not run against
-  real hardware or inside a DAW. Expect first-run issues.
+* The default-feature backends (`hidapi`, `gilrs`, `cpal`, `midir`, `eframe` window) were only
+  type-checked (or unit-tested against fakes), never run on real hardware, and the plugin was
+  not tested in any DAW. Expect first-run issues.
 * On the development machine (no system dev headers) the `hid` feature could not be compiled
   at all, and the plugin bundle was produced with `--no-default-features --features gui`.
 * Bundling and loading on macOS and Windows is untested; macOS bundles are unsigned.
 * Per-control curve / deadzone / smoothing edits and the quantize-latch toggle in the UI are
   not backed by preset data yet and have no effect on sound.
 * Clicking a pad in the UI (audition) is not wired to the engine.
+* Not implemented: arpeggiator (preset 05 and play mode 2 are placeholders), reverb size,
+  transient punch and synth / sampler balance parameters, 14-bit CCs. Preset 04's stutter is
+  approximated. CLAP note-expression output exists in the encoder but nothing generates it.
+* Standalone user presets do not save dropped WAVs (pads revert to the factory kit on restart).
+* Dropping a WAV into the plugin editor on Linux / X11 is unverified (it depends on baseview /
+  nice-plug-egui forwarding the dropped files).
+* If hidapi cannot initialise, DualSense raw HID is disabled (message on stderr) and only the
+  `gilrs` fallback is used.
 * Plugin parameter changes reach the engine through a worker thread that polls every ~4 ms, so
   automation is applied with a few milliseconds of jitter and offline bounces with automation
   are not sample-repeatable.
