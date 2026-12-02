@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/pulsepad-core", "crates/pulsepad-controller", "crates/pulsepad-dsp", "crates/pulsepad-ui", "crates/pulsepad-standalone"]
+members = ["crates/pulsepad-core", "crates/pulsepad-controller", "crates/pulsepad-dsp", "crates/pulsepad-ui", "crates/pulsepad-standalone", "crates/pulsepad-plugin", "xtask"]
 
 [workspace.package]
 version = "0.1.0"

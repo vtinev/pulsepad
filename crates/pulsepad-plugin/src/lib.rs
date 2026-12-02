@@ -1,0 +1,597 @@
+//! PulsePad as a CLAP / VST3 instrument (`nice-plug`).
+//!
+//! # Threads
+//! * **Audio thread** (`process`): wait-free only. Reads the controller snapshot from its own
+//!   [`HubClient`], runs [`AudioEngine::process_block`] into pre-allocated buffers and forwards
+//!   the resulting MIDI as host note events. No allocation, locks, FFT or I/O; telemetry goes out
+//!   through an `rtrb` ring (dropped if full).
+//! * **Worker thread** ([`worker`]): everything that allocates or blocks - building boxed
+//!   presets from parameter changes (`UpdateParams`, non-flushing) or preset switches
+//!   (`LoadPreset`), dropping reclaimed presets / sample buffers, WAV decoding, FFT forwarding,
+//!   haptic output / focus via the hub. The parameters are the single source of truth: the worker
+//!   polls them, so no `execute_background` plumbing is needed on the audio path.
+//! * **Editor thread**: [`editor`] (feature `gui`) translates `UiAction`s into host-visible
+//!   parameter gestures ([`actions`]).
+//!
+//! Every `process` call may emit MIDI with sample offsets `0..frames` (engine events keep their
+//! order, one sample apart, clamped to the last sample of the block; the engine itself produces
+//! events once per block).
+pub mod actions;
+#[cfg(feature = "gui")]
+pub mod editor;
+pub mod midi_out;
+pub mod params;
+pub mod shared;
+pub mod worker;
+
+use nice_plug::prelude::*;
+use params::PulsePadParams;
+use pulsepad_controller::{ControllerHub, HubClient};
+use pulsepad_dsp::{AudioEngine, EngineTelemetry, MidiEvent};
+use rtrb::{Consumer, Producer, RingBuffer};
+use shared::{EngineLink, Msg, Shared};
+use std::num::NonZeroU32;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+
+const MIDI_BUF: usize = 512;
+const FFT_RING: usize = 32_768;
+const TEL_RING: usize = 256;
+
+/// Audio-thread state: built in `initialize`, only touched by `process` afterwards.
+struct Rt {
+    engine: AudioEngine,
+    client: HubClient,
+    midi: Vec<MidiEvent>,
+    tel_tx: Producer<EngineTelemetry>,
+}
+
+impl Rt {
+    /// Build the engine and the non-audio ends of its rings (`initialize`, tests).
+    fn build(sr: f32, client: HubClient) -> Option<(Rt, EngineLink)> {
+        let (fft_tx, fft_rx) = RingBuffer::<f32>::new(FFT_RING / 2);
+        let (tel_tx, tel_rx) = RingBuffer::<EngineTelemetry>::new(TEL_RING);
+        let mut engine = AudioEngine::new(sr, fft_tx);
+        let cmd_tx = engine.command_producer()?;
+        let reclaim_rx = engine.reclaim_consumer()?;
+        let rt = Rt {
+            engine,
+            client,
+            midi: vec![MidiEvent::AllNotesOff { ch: 0 }; MIDI_BUF],
+            tel_tx,
+        };
+        let link = EngineLink {
+            sample_rate: sr as u32,
+            cmd_tx,
+            reclaim_rx,
+            fft_rx,
+            tel_rx,
+        };
+        Some((rt, link))
+    }
+
+    /// One audio block; real-time safe. `emit` receives host events in order.
+    fn run_block(
+        &mut self,
+        panic: bool,
+        chans: &mut [&mut [f32]],
+        mut emit: impl FnMut(PluginNoteEvent<PulsePadPlugin>),
+    ) {
+        let frames = chans.first().map_or(0, |c| c.len());
+        if panic {
+            for ch in 0..16u8 {
+                emit(NoteEvent::MidiCC {
+                    timing: 0,
+                    channel: ch,
+                    cc: 123,
+                    value: 0.0,
+                });
+            }
+        }
+        if chans.len() < 2 || frames == 0 {
+            return;
+        }
+        let snap = self.client.snapshot();
+        let (l, r) = chans.split_at_mut(1);
+        let tel = self
+            .engine
+            .process_block(&snap, &mut *l[0], &mut *r[0], &mut self.midi);
+        let last = (frames - 1) as u32;
+        for (i, ev) in self.midi[..tel.midi_count.min(MIDI_BUF)].iter().enumerate() {
+            emit(midi_out::to_note_event(ev, (i as u32).min(last)));
+        }
+        let _ = self.tel_tx.push(tel);
+    }
+}
+
+pub struct PulsePadPlugin {
+    params: Arc<PulsePadParams>,
+    shared: Arc<Shared>,
+    rx: Option<Receiver<Msg>>,
+    fft_out: Option<Producer<f32>>,
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    fft_in: Option<Consumer<f32>>,
+    worker: Option<JoinHandle<()>>,
+    rt: Option<Rt>,
+}
+
+impl Default for PulsePadPlugin {
+    fn default() -> Self {
+        let params = Arc::new(PulsePadParams::default());
+        let (tx, rx) = mpsc::channel();
+        let (fft_out, fft_in) = RingBuffer::<f32>::new(FFT_RING);
+        Self {
+            shared: Arc::new(Shared::new(params.clone(), tx)),
+            params,
+            rx: Some(rx),
+            fft_out: Some(fft_out),
+            fft_in: Some(fft_in),
+            worker: None,
+            rt: None,
+        }
+    }
+}
+
+impl Drop for PulsePadPlugin {
+    fn drop(&mut self) {
+        let _ = self.shared.tx.send(Msg::Stop);
+        if let Some(j) = self.worker.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+impl Plugin for PulsePadPlugin {
+    const NAME: &'static str = "PulsePad";
+    const VENDOR: &'static str = "PulsePad";
+    const URL: &'static str = "";
+    const EMAIL: &'static str = "";
+    const VERSION: &'static str = env!("CARGO_PKG_VERSION");
+
+    const AUDIO_IO_LAYOUTS: &'static [AudioIOLayout] = &[AudioIOLayout {
+        main_input_channels: None,
+        main_output_channels: NonZeroU32::new(2),
+        ..AudioIOLayout::const_default()
+    }];
+
+    // Notes, CCs, pitch bend and channel pressure go out; the plugin takes no host MIDI input
+    // (the controller is its input).
+    const MIDI_INPUT: MidiConfig = MidiConfig::None;
+    const MIDI_OUTPUT: MidiConfig = MidiConfig::MidiCCs;
+
+    type SysExMessage = ();
+    type BackgroundTask = ();
+
+    fn params(&self) -> Arc<dyn Params> {
+        self.params.clone()
+    }
+
+    #[cfg(feature = "gui")]
+    fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Box<dyn Editor>> {
+        let fft_rx = self.fft_in.take()?;
+        editor::create(
+            self.shared.clone(),
+            fft_rx,
+            self.params.editor_state.clone(),
+        )
+    }
+
+    fn initialize(
+        &mut self,
+        _layout: &AudioIOLayout,
+        cfg: &BufferConfig,
+        _context: &mut impl InitContext<Self>,
+    ) -> bool {
+        let sr = cfg.sample_rate;
+        let hub = ControllerHub::global();
+        let Some((rt, link)) = Rt::build(sr, hub.subscribe()) else {
+            return false;
+        };
+        let restart = self.rt.is_some();
+        self.rt = Some(rt);
+        if restart {
+            // The old engine's sounding notes vanish with it: tell the host.
+            self.shared.panic_flag.store(true, Ordering::Release);
+        }
+        if let (Some(rx), Some(fft_out)) = (self.rx.take(), self.fft_out.take()) {
+            let worker = worker::Worker::new(
+                self.shared.clone(),
+                hub.subscribe(),
+                fft_out,
+                worker::default_preset_dir(),
+            );
+            self.worker = std::thread::Builder::new()
+                .name("pulsepad-plugin-worker".into())
+                .spawn(move || worker::run(worker, rx))
+                .ok();
+            if self.worker.is_none() {
+                return false;
+            }
+        }
+        self.shared.view().sample_rate = sr;
+        let _ = self.shared.tx.send(Msg::Attach(link));
+        true
+    }
+
+    fn reset(&mut self) {
+        self.shared.panic_flag.store(true, Ordering::Release);
+    }
+
+    fn process(
+        &mut self,
+        buffer: &mut Buffer,
+        _aux: &mut AuxiliaryBuffers,
+        context: &mut impl ProcessContext<Self>,
+    ) -> ProcessStatus {
+        let Some(rt) = self.rt.as_mut() else {
+            return ProcessStatus::Normal;
+        };
+        let panic = self.shared.panic_flag.swap(false, Ordering::AcqRel);
+        rt.run_block(panic, buffer.as_slice(), |ev| context.send_event(ev));
+        ProcessStatus::KeepAlive
+    }
+}
+
+impl ClapPlugin for PulsePadPlugin {
+    const CLAP_ID: &'static str = "org.pulsepad.instrument";
+    const CLAP_DESCRIPTION: Option<&'static str> =
+        Some("Gamepad-driven synth, sampler and MIDI controller");
+    const CLAP_MANUAL_URL: Option<&'static str> = None;
+    const CLAP_SUPPORT_URL: Option<&'static str> = None;
+    const CLAP_FEATURES: &'static [ClapFeature] = &[
+        ClapFeature::Instrument,
+        ClapFeature::Synthesizer,
+        ClapFeature::NoteEffect,
+    ];
+}
+
+impl Vst3Plugin for PulsePadPlugin {
+    const VST3_CLASS_ID: [u8; 16] = *b"PulsePadSynth.01";
+    const VST3_SUBCATEGORIES: &'static [Vst3SubCategory] =
+        &[Vst3SubCategory::Instrument, Vst3SubCategory::Synth];
+}
+
+nice_export_clap!(PulsePadPlugin);
+nice_export_vst3!(PulsePadPlugin);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::params::ParamWriter;
+    use crate::params::{DirectWriter, PersistedState, MOD_SOURCES};
+    use pulsepad_core::{CurveKind, ModSource, TriggerProfile};
+
+    #[test]
+    fn plugin_params_expose_16_automatable_mod_slots_and_persist_state() {
+        let params = PulsePadParams::default();
+        assert_eq!(params.mod_slots.len(), 16);
+        assert!(params.cutoff_hz.value() >= 20.0 && params.cutoff_hz.value() <= 20_000.0);
+        // every slot exposes enable/depth/source/target as host params (4 x 16, unique ids)
+        let map = params.param_map();
+        let ids: std::collections::HashSet<_> = map.iter().map(|(id, _, _)| id.clone()).collect();
+        assert_eq!(ids.len(), map.len(), "param ids must be unique");
+        for i in 1..=16 {
+            for k in ["en", "depth", "src", "tgt"] {
+                assert!(ids.contains(&format!("{k}_{i}")), "missing {k}_{i}");
+            }
+        }
+        // preset_state is persisted
+        assert!(params.serialize_fields().contains_key("preset_state"));
+    }
+
+    #[test]
+    fn saved_state_round_trips_a_modified_preset() {
+        let a = PulsePadParams::default();
+        {
+            let mut g = a.lock_state();
+            g.preset.pads[2].curve = CurveKind::Stepped(5);
+            g.preset.r2_trigger = TriggerProfile::Spring {
+                start: 0.3,
+                force: 0.7,
+            };
+            g.preset.name = "Round Trip".into();
+            g.pad_paths.push((4, "/tmp/kick.wav".into()));
+        }
+        let mut w = DirectWriter;
+        a.write_change(&mut w, &pulsepad_ui::ParamChange::FilterCutoff(1234.0));
+        a.write_change(
+            &mut w,
+            &pulsepad_ui::ParamChange::ModSource {
+                slot: 5,
+                source: ModSource::Shake,
+            },
+        );
+        a.sync_into();
+        let saved = a.serialize_fields();
+
+        let b = PulsePadParams::default();
+        assert_ne!(*b.lock_state(), *a.lock_state());
+        b.deserialize_fields(&saved);
+        assert_eq!(*b.lock_state(), *a.lock_state());
+        let st: PersistedState = b.lock_state().clone();
+        assert_eq!(st.preset.pads[2].curve, CurveKind::Stepped(5));
+        assert_eq!(st.preset.name, "Round Trip");
+        assert!((st.preset.filter.cutoff_hz - 1234.0).abs() < 0.5);
+        assert_eq!(st.preset.mod_slots[5].source, ModSource::Shake);
+        assert_eq!(st.pad_paths, vec![(4, "/tmp/kick.wav".to_string())]);
+        // plain param values are stored by the host, not in the blob: only the blob round-trips
+        assert_eq!(
+            MOD_SOURCES[a.mod_slots[5].source.value() as usize],
+            ModSource::Shake
+        );
+    }
+
+    #[test]
+    fn plugin_metadata_matches_the_spec() {
+        assert_eq!(PulsePadPlugin::CLAP_ID, "org.pulsepad.instrument");
+        assert_eq!(PulsePadPlugin::VST3_CLASS_ID.len(), 16);
+        assert!(PulsePadPlugin::CLAP_FEATURES.contains(&ClapFeature::NoteEffect));
+        assert_eq!(PulsePadPlugin::MIDI_OUTPUT, MidiConfig::MidiCCs);
+    }
+
+    // ---- worker / actions / audio-block integration (no host needed) ----
+    use crate::actions::handle_action;
+    use pulsepad_controller::hub::MockDriver;
+    use pulsepad_core::{ControlId, ControllerSnapshot};
+    use pulsepad_dsp::factory_presets;
+    use pulsepad_ui::{ParamChange, UiAction};
+    use std::time::{Duration, Instant};
+
+    struct Rig {
+        shared: Arc<Shared>,
+        worker: worker::Worker,
+        rx: Receiver<Msg>,
+        rt: Rt,
+        _fft_ui: Consumer<f32>,
+    }
+
+    fn wait_for(what: &str, mut f: impl FnMut() -> bool) {
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(3) {
+            if f() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    fn rig(snap: ControllerSnapshot) -> Rig {
+        let hub = ControllerHub::new_for_test(MockDriver::new_dualsense().with_snapshot(snap));
+        let probe = hub.subscribe();
+        wait_for("controller snapshot", || {
+            probe.snapshot().connected == snap.connected
+        });
+        let params = Arc::new(PulsePadParams::default());
+        let (tx, rx) = mpsc::channel();
+        let shared = Arc::new(Shared::new(params, tx));
+        let (fft_out, _fft_ui) = RingBuffer::<f32>::new(1 << 15);
+        let dir = std::env::temp_dir().join(format!("pulsepad-plugin-test-{}", std::process::id()));
+        let mut worker = worker::Worker::new(shared.clone(), hub.subscribe(), fft_out, dir);
+        let (rt, link) = Rt::build(48_000.0, hub.subscribe()).unwrap();
+        worker.handle(Msg::Attach(link));
+        Rig {
+            shared,
+            worker,
+            rx,
+            rt,
+            _fft_ui,
+        }
+    }
+
+    impl Rig {
+        fn pump(&mut self) {
+            while let Ok(m) = self.rx.try_recv() {
+                self.worker.handle(m);
+            }
+            self.worker.tick();
+        }
+
+        /// Audio thread only (no worker activity).
+        fn audio(&mut self, blocks: usize) -> (Vec<f32>, Vec<PluginNoteEvent<PulsePadPlugin>>) {
+            let (mut audio, mut events) = (Vec::new(), Vec::new());
+            for _ in 0..blocks {
+                let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+                let panic = self.shared.panic_flag.swap(false, Ordering::AcqRel);
+                self.rt
+                    .run_block(panic, &mut [&mut l[..], &mut r[..]], |e| events.push(e));
+                audio.extend_from_slice(&l);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            (audio, events)
+        }
+
+        /// Worker, audio thread for `blocks` blocks, worker again.
+        fn run(&mut self, blocks: usize) -> (Vec<f32>, Vec<PluginNoteEvent<PulsePadPlugin>>) {
+            self.pump();
+            let out = self.audio(blocks);
+            self.worker.tick();
+            out
+        }
+    }
+
+    fn pressed(ids: &[ControlId]) -> ControllerSnapshot {
+        let mut s = ControllerSnapshot {
+            connected: true,
+            ..Default::default()
+        };
+        for id in ids {
+            s.set_button(*id, true);
+        }
+        s
+    }
+
+    #[test]
+    fn audio_blocks_turn_controller_input_into_host_note_events() {
+        let mut r = rig(pressed(&[ControlId::Cross]));
+        let (audio, events) = r.run(40);
+        assert!(audio.iter().all(|s| s.is_finite()));
+        assert!(audio.iter().any(|s| s.abs() > 1e-4), "held pad is audible");
+        let on: Vec<_> = events
+            .iter()
+            .filter(|e| matches!(e, NoteEvent::NoteOn { .. }))
+            .collect();
+        assert!(!on.is_empty(), "NoteOn reaches the host: {events:?}");
+        assert!(
+            events.iter().all(|e| e.timing() < 256),
+            "timing inside the block"
+        );
+        assert!(r.shared.view().peak > 0.0, "telemetry flows to the view");
+        assert!(r.shared.view().active_voices > 0);
+    }
+
+    #[test]
+    fn panic_flag_emits_cc123_on_all_channels() {
+        let mut r = rig(ControllerSnapshot::default());
+        r.shared.panic_flag.store(true, Ordering::Release);
+        let (_, events) = r.run(1);
+        for ch in 0..16u8 {
+            assert!(
+                events.iter().any(|e| matches!(
+                    e,
+                    NoteEvent::MidiCC { channel, cc: 123, .. } if *channel == ch
+                )),
+                "CC123 missing on channel {ch}"
+            );
+        }
+    }
+
+    #[test]
+    fn knob_moves_use_update_params_never_load_preset() {
+        let mut r = rig(ControllerSnapshot::default());
+        r.run(1);
+        let load = r.rt.engine.preset().clone();
+        let mut w = DirectWriter;
+        assert_eq!(
+            r.worker.sent_counts(),
+            (0, 1),
+            "attach sends exactly one LoadPreset"
+        );
+        handle_action(
+            &r.shared,
+            &mut w,
+            UiAction::UpdateParam(ParamChange::FilterCutoff(1234.0)),
+        );
+        // a pad curve is not a parameter: it goes through the persisted preset
+        handle_action(
+            &r.shared,
+            &mut w,
+            UiAction::UpdateParam(ParamChange::PadCurve {
+                pad: 3,
+                curve: CurveKind::Exp,
+            }),
+        );
+        r.run(2);
+        let p = r.rt.engine.preset();
+        assert!((p.filter.cutoff_hz - 1234.0).abs() < 1.0);
+        assert_eq!(p.pads[3].curve, CurveKind::Exp);
+        assert_ne!(p.filter.cutoff_hz, load.filter.cutoff_hz);
+        assert_eq!(
+            r.worker.sent_counts().1,
+            1,
+            "no further LoadPreset was sent"
+        );
+        assert!(r.worker.sent_counts().0 >= 1, "an UpdateParams was sent");
+    }
+
+    #[test]
+    fn host_automation_of_a_param_reaches_the_engine_without_a_note_flush() {
+        let mut r = rig(pressed(&[ControlId::Cross]));
+        let (_, first) = r.run(30);
+        assert!(first.iter().any(|e| matches!(e, NoteEvent::NoteOn { .. })));
+        // "automate" the cutoff exactly like a host would (param store, no editor involved)
+        DirectWriter.float(&r.shared.params.cutoff_hz, 777.0);
+        let (_, later) = r.run(10);
+        assert!((r.rt.engine.preset().filter.cutoff_hz - 777.0).abs() < 1.0);
+        assert!(
+            !later.iter().any(|e| matches!(
+                e,
+                NoteEvent::NoteOff { .. } | NoteEvent::MidiCC { cc: 123, .. }
+            )),
+            "UpdateParams must not flush notes: {later:?}"
+        );
+    }
+
+    #[test]
+    fn select_preset_loads_it_into_params_and_engine() {
+        let mut r = rig(ControllerSnapshot::default());
+        r.run(1);
+        let target = factory_presets()[3].clone();
+        handle_action(&r.shared, &mut DirectWriter, UiAction::SelectPreset(3));
+        r.run(2);
+        let p = r.rt.engine.preset();
+        assert_eq!(p.name, target.name);
+        assert!((r.shared.params.cutoff_hz.value() - target.filter.cutoff_hz).abs() < 1.0);
+        assert!((p.filter.cutoff_hz - target.filter.cutoff_hz).abs() < 1.0);
+        assert_eq!(r.shared.view().preset_index, 3);
+        assert_eq!(
+            r.worker.sent_counts().1,
+            2,
+            "a switch is a second LoadPreset"
+        );
+    }
+
+    #[test]
+    fn reclaimed_objects_are_dropped_by_the_worker() {
+        let mut r = rig(ControllerSnapshot::default());
+        r.run(1);
+        assert_eq!(r.worker.reclaim_pending(), 0);
+        handle_action(
+            &r.shared,
+            &mut DirectWriter,
+            UiAction::UpdateParam(ParamChange::Attack(0.5)),
+        );
+        r.pump(); // worker builds + sends UpdateParams
+        r.audio(1); // audio thread swaps the preset and hands the old one back
+        assert_eq!(
+            r.worker.reclaim_pending(),
+            1,
+            "old preset waits in the ring"
+        );
+        r.worker.tick(); // ... and is freed on the worker side
+        assert_eq!(r.worker.reclaim_pending(), 0);
+    }
+
+    #[test]
+    fn bad_wav_drop_is_reported_not_fatal() {
+        let mut r = rig(ControllerSnapshot::default());
+        handle_action(
+            &r.shared,
+            &mut DirectWriter,
+            UiAction::DropWav {
+                pad: 0,
+                path: "/definitely/missing.wav".into(),
+            },
+        );
+        wait_for("wav error status", || {
+            r.run(1);
+            r.shared.view().status.starts_with("wav:")
+        });
+        assert!(r.shared.params.lock_state().pad_paths.is_empty());
+    }
+
+    #[test]
+    fn focus_and_controller_actions_reach_the_hub() {
+        let mut r = rig(pressed(&[]));
+        handle_action(&r.shared, &mut DirectWriter, UiAction::ClaimFocus);
+        handle_action(
+            &r.shared,
+            &mut DirectWriter,
+            UiAction::SelectController(Some("mock-dualsense".into())),
+        );
+        wait_for("focus claim", || {
+            r.run(1);
+            r.shared.view().focus_claimed
+        });
+        assert_eq!(
+            r.shared.view().selected_controller.as_deref(),
+            Some("mock-dualsense")
+        );
+        wait_for("controller listed", || {
+            r.run(1);
+            !r.shared.view().controllers.is_empty()
+        });
+    }
+}

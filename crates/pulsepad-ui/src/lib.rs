@@ -1,6 +1,7 @@
 #![allow(unknown_lints, float_literal_f32_fallback)]
 //! PulsePad "Obsidian CAD" vector-studio UI built on `egui` (no windowing deps; hosts bring their own).
 pub mod blueprint;
+pub mod bridge;
 pub mod panels;
 pub mod state;
 pub mod theme;

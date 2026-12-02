@@ -1,0 +1,30 @@
+[package]
+name = "pulsepad-plugin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[dependencies]
+pulsepad-core = { path = "../pulsepad-core" }
+pulsepad-dsp = { path = "../pulsepad-dsp" }
+pulsepad-ui = { path = "../pulsepad-ui" }
+pulsepad-controller = { path = "../pulsepad-controller", default-features = false }
+nice-plug = { version = "=0.1.10", default-features = false, features = ["vst3"] }
+nice-plug-egui = { version = "=0.1.5", optional = true }
+egui.workspace = true
+rtrb.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+dirs = "6"
+
+[features]
+default = ["gui", "hid", "gilrs"]
+gui = ["dep:nice-plug-egui"]
+hid = ["pulsepad-controller/hid"]
+gilrs = ["pulsepad-controller/gilrs"]
+
+[dev-dependencies]
+pulsepad-controller = { path = "../pulsepad-controller", default-features = false, features = ["test-util"] }

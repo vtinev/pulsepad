@@ -12,6 +12,7 @@ pub use router::*;
 pub use scale::*;
 pub mod sampler;
 pub mod synth;
+pub mod wav_loader;
 
 pub use sampler::*;
 pub use synth::*;
