@@ -20,6 +20,7 @@ fn main() {
         audio_backend(),
         Box::new(MidiOutHost::new()),
         default_preset_dir(),
+        pulsepad_standalone::settings::default_settings_path(),
     );
     #[cfg(feature = "gui")]
     if let Err(e) = pulsepad_standalone::gui::run(host, fft_rx) {

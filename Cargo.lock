@@ -3295,7 +3295,9 @@ dependencies = [
  "pulsepad-core",
  "pulsepad-dsp",
  "pulsepad-ui",
+ "ron",
  "rtrb",
+ "serde",
 ]
 
 [[package]]

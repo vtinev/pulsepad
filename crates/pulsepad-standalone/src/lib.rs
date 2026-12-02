@@ -8,5 +8,6 @@ pub mod bridge;
 #[cfg(feature = "gui")]
 pub mod gui;
 pub mod midi_host;
+pub mod settings;
 pub mod wav_loader;
 pub mod worker;

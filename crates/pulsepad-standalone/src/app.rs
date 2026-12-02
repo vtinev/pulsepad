@@ -7,6 +7,7 @@ use crate::audio_host::{
 };
 use crate::bridge::apply_param;
 use crate::midi_host::{select_midi_port, MidiBackend, NO_MIDI_LABEL};
+use crate::settings::{AppSettings, MIDI_OFF};
 use crate::wav_loader::WavLoader;
 use crate::worker::{MidiStatus, WorkerHandle};
 use pulsepad_controller::{ControllerHub, HubClient};
@@ -19,6 +20,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 const UI_FFT_RING: usize = 32_768;
+
+fn missing(name: &str) -> String {
+    format!("saved device \"{name}\" not found, using default")
+}
 
 /// `<data_dir>/pulsepad/presets`.
 pub fn default_preset_dir() -> PathBuf {
@@ -57,6 +62,9 @@ pub struct HostApp {
     status: String,
     last_midi_err: String,
     view: UiViewState,
+    /// What is saved: the user's last choices, even ones not available right now.
+    settings: AppSettings,
+    settings_path: PathBuf,
 }
 
 impl Drop for HostApp {
@@ -79,18 +87,40 @@ impl HostApp {
         backend: Box<dyn AudioBackend>,
         midi: Box<dyn MidiBackend>,
         preset_dir: PathBuf,
+        settings_path: PathBuf,
     ) -> (Self, Consumer<f32>) {
         let (fft_out, fft_rx) = RingBuffer::<f32>::new(UI_FFT_RING);
         let midi_status = MidiStatus::default();
         let worker = WorkerHandle::spawn(fft_out, midi_status.clone());
+        let settings = AppSettings::load(&settings_path);
+        let mut notes = Vec::new();
         let mut presets = factory_presets();
         presets.extend(PresetStore::load_user_presets(&preset_dir));
-        let preset = presets.first().cloned().unwrap_or_default();
+        let preset_index = settings
+            .preset_name
+            .as_ref()
+            .and_then(|n| presets.iter().position(|p| &p.name == n))
+            .unwrap_or(0);
+        let preset = presets.get(preset_index).cloned().unwrap_or_default();
+        // Audio: the saved device if it is still there, else the system default.
+        let device = match &settings.output_device {
+            Some(d) if backend.output_devices().contains(d) => Some(d.clone()),
+            Some(d) => {
+                notes.push(missing(d));
+                None
+            }
+            None => None,
+        };
+        let config = AudioConfig {
+            device,
+            buffer_size: settings.buffer_size,
+            ..AudioConfig::default()
+        };
         let ui_client = hub.subscribe();
         let mut app = Self {
             hub,
             ui_client,
-            audio: AudioHost::new(backend, AudioConfig::default()),
+            audio: AudioHost::new(backend, config),
             midi,
             worker,
             midi_status,
@@ -100,7 +130,7 @@ impl HostApp {
             sample_rate: crate::audio_host::PREFERRED_SAMPLE_RATE,
             pending: VecDeque::new(),
             presets,
-            preset_index: 0,
+            preset_index,
             preset,
             preset_dirty: false,
             preset_dir,
@@ -116,15 +146,38 @@ impl HostApp {
             status: String::new(),
             last_midi_err: String::new(),
             view: UiViewState::default(),
+            settings,
+            settings_path,
         };
         if let Err(e) = app.open_audio() {
-            app.status = format!("audio: {e}");
+            notes.push(format!("audio: {e}"));
         }
         app.claim_focus();
         app.refresh_devices();
-        let first = select_midi_port(&app.midi_ports, None).map(|i| app.midi_ports[i].clone());
-        app.set_midi_out(first);
+        // MIDI: "none" is off; a saved port that is gone falls back to the automatic choice
+        // (which never picks the Windows built-in synth).
+        let midi = match app.settings.midi_out.clone() {
+            Some(m) if m == MIDI_OFF => None,
+            saved => {
+                if let Some(m) = saved.as_deref() {
+                    if !app.midi_ports.iter().any(|p| p == m) {
+                        notes.push(missing(m));
+                    }
+                }
+                select_midi_port(&app.midi_ports, saved.as_deref())
+                    .map(|i| app.midi_ports[i].clone())
+            }
+        };
+        app.set_midi_out(midi);
+        app.status = notes.join("; ");
         (app, fft_rx)
+    }
+
+    /// Persist the current choices; a failure only shows in the status line.
+    fn save_settings(&mut self) {
+        if let Err(e) = self.settings.save(&self.settings_path) {
+            self.status = format!("settings: {e}");
+        }
     }
 
     pub fn status(&self) -> &str {
@@ -261,6 +314,8 @@ impl HostApp {
                     self.preset = p.clone();
                     self.preset_index = i;
                     self.queue_preset();
+                    self.settings.preset_name = Some(self.preset.name.clone());
+                    self.save_settings();
                 }
             }
             UiAction::SavePreset(name) => self.save_preset(name),
@@ -316,28 +371,48 @@ impl HostApp {
                     }
                 };
                 self.preset_index = idx;
+                self.settings.preset_name = Some(name);
+                self.save_settings();
             }
             Err(e) => self.status = format!("save failed: {e}"),
         }
     }
 
     fn audio_settings(&mut self, change: AudioSettingsChange) {
+        let mut chosen = false;
         if let Some(label) = change.midi_out {
-            self.set_midi_out((label != NO_MIDI_LABEL).then_some(label));
+            let on = label != NO_MIDI_LABEL;
+            self.settings.midi_out = Some(if on { label.clone() } else { MIDI_OFF.into() });
+            self.set_midi_out(on.then_some(label));
+            chosen = true;
         }
         if change.output_device.is_some() || change.buffer_size.is_some() {
             let mut cfg = self.audio.config().clone();
-            if let Some(d) = change.output_device {
-                cfg.device = Some(d);
+            if let Some(d) = &change.output_device {
+                cfg.device = Some(d.clone());
             }
             if let Some(b) = change.buffer_size {
                 cfg.buffer_size = b.clamp(16, 4096);
             }
+            let saved = cfg.clone();
             self.status = match self.restart_audio(cfg) {
-                Ok(()) => String::new(),
+                Ok(()) => {
+                    // Only what the user changed; an untouched missing device stays saved.
+                    if change.output_device.is_some() {
+                        self.settings.output_device = saved.device;
+                    }
+                    if change.buffer_size.is_some() {
+                        self.settings.buffer_size = saved.buffer_size;
+                    }
+                    chosen = true;
+                    String::new()
+                }
                 Err(e) => format!("audio: {e}"),
             };
             self.refresh_devices();
+        }
+        if chosen {
+            self.save_settings();
         }
     }
 
@@ -448,6 +523,7 @@ mod tests {
     use super::*;
     use crate::audio_host::{NullBackend, NullHandle};
     use crate::midi_host::{MidiSink, SinkFactory};
+    use crate::settings::MIDI_OFF;
     use pulsepad_controller::hub::MockDriver;
     use pulsepad_core::{ControlId, ControllerSnapshot};
     use pulsepad_ui::ParamChange;
@@ -467,10 +543,11 @@ mod tests {
     struct FakeMidi {
         log: Log,
         opened: Arc<Mutex<Vec<String>>>,
+        ports: Vec<String>,
     }
     impl MidiBackend for FakeMidi {
         fn list_ports(&self) -> Vec<String> {
-            vec!["Fake A".into(), "Fake B".into()]
+            self.ports.clone()
         }
         fn sink_factory(&self, label: &str) -> SinkFactory {
             let (log, opened, label) = (self.log.clone(), self.opened.clone(), label.to_string());
@@ -504,6 +581,11 @@ mod tests {
     fn rig(name: &str, snap: ControllerSnapshot) -> Rig {
         let dir = std::env::temp_dir().join(format!("pulsepad-test-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
+        rig_with(dir, snap, &["Fake A", "Fake B"])
+    }
+
+    /// A rig on an existing folder (presets and settings survive between rigs).
+    fn rig_with(dir: PathBuf, snap: ControllerSnapshot, ports: &[&str]) -> Rig {
         let driver = MockDriver::new_dualsense().with_snapshot(snap);
         let sent = driver.sent.clone();
         let hub = ControllerHub::new_for_test(driver);
@@ -517,9 +599,15 @@ mod tests {
         let midi = FakeMidi {
             log: log.clone(),
             opened: opened.clone(),
+            ports: ports.iter().map(|p| p.to_string()).collect(),
         };
-        let (app, _fft_rx) =
-            HostApp::new(hub, Box::new(backend), Box::new(midi), dir.join("presets"));
+        let (app, _fft_rx) = HostApp::new(
+            hub,
+            Box::new(backend),
+            Box::new(midi),
+            dir.join("presets"),
+            dir.join("settings.ron"),
+        );
         Rig {
             app,
             null,
@@ -724,6 +812,128 @@ mod tests {
         let _ = std::fs::remove_dir_all(&r.dir);
     }
 
+    fn settings_in(dir: &std::path::Path) -> AppSettings {
+        AppSettings::load(&dir.join("settings.ron"))
+    }
+
+    #[test]
+    fn audio_midi_and_preset_choices_survive_a_restart() {
+        let dir =
+            std::env::temp_dir().join(format!("pulsepad-test-remember-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut r = rig_with(
+            dir.clone(),
+            ControllerSnapshot::default(),
+            &["Fake A", "Fake B"],
+        );
+        assert!(
+            !dir.join("settings.ron").exists(),
+            "nothing saved before a choice"
+        );
+        r.app
+            .handle_action(UiAction::OpenAudioSettings(AudioSettingsChange {
+                output_device: Some(NullBackend::DEVICE.into()),
+                buffer_size: Some(256),
+                midi_out: Some(NO_MIDI_LABEL.into()),
+            }));
+        r.app.handle_action(UiAction::SelectPreset(3));
+        let name = r.app.tick().preset.name.clone();
+        drop(r);
+        let s = settings_in(&dir);
+        assert_eq!(s.output_device.as_deref(), Some(NullBackend::DEVICE));
+        assert_eq!(s.buffer_size, 256);
+        assert_eq!(s.midi_out.as_deref(), Some(MIDI_OFF));
+        assert_eq!(s.preset_name.as_deref(), Some(name.as_str()));
+
+        let mut r = rig_with(
+            dir.clone(),
+            ControllerSnapshot::default(),
+            &["Fake A", "Fake B"],
+        );
+        assert_eq!(r.null.info().unwrap().buffer_frames, Some(256));
+        assert_eq!(
+            r.app.audio().config().device.as_deref(),
+            Some(NullBackend::DEVICE)
+        );
+        let v = r.app.tick().clone();
+        assert_eq!(v.current_midi_out, None, "MIDI stays off");
+        assert_eq!(v.preset_index, 3);
+        assert_eq!(v.preset.name, name);
+        assert_eq!(v.status, "");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_saved_device_or_port_that_is_gone_falls_back_but_stays_saved() {
+        let dir = std::env::temp_dir().join(format!("pulsepad-test-gone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        AppSettings {
+            output_device: Some("USB Interface".into()),
+            buffer_size: 512,
+            midi_out: Some("Old Port".into()),
+            preset_name: Some("No Such Preset".into()),
+        }
+        .save(&dir.join("settings.ron"))
+        .unwrap();
+        // The only other port is the Windows synth: automatic choice must skip it.
+        let mut r = rig_with(
+            dir.clone(),
+            ControllerSnapshot::default(),
+            &["Microsoft GS Wavetable Synth", "Loop Port"],
+        );
+        assert_eq!(r.app.audio().config().device, None, "default output");
+        assert_eq!(r.null.info().unwrap().buffer_frames, Some(512));
+        let v = r.app.tick().clone();
+        assert!(
+            v.status
+                .contains(r#"saved device "USB Interface" not found, using default"#),
+            "{}",
+            v.status
+        );
+        assert!(v
+            .status
+            .contains(r#"saved device "Old Port" not found, using default"#));
+        assert_eq!(v.current_midi_out.as_deref(), Some("Loop Port"));
+        assert_eq!(v.preset_index, 0);
+        // An unrelated choice keeps the missing device in the file ...
+        r.app
+            .handle_action(UiAction::OpenAudioSettings(AudioSettingsChange {
+                buffer_size: Some(128),
+                ..Default::default()
+            }));
+        let s = settings_in(&dir);
+        assert_eq!(s.buffer_size, 128);
+        assert_eq!(s.output_device.as_deref(), Some("USB Interface"));
+        assert_eq!(s.midi_out.as_deref(), Some("Old Port"));
+        // ... until the user picks a new one.
+        r.app
+            .handle_action(UiAction::OpenAudioSettings(AudioSettingsChange {
+                output_device: Some(NullBackend::DEVICE.into()),
+                midi_out: Some("Loop Port".into()),
+                ..Default::default()
+            }));
+        let s = settings_in(&dir);
+        assert_eq!(s.output_device.as_deref(), Some(NullBackend::DEVICE));
+        assert_eq!(s.midi_out.as_deref(), Some("Loop Port"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_settings_save_only_shows_a_status() {
+        let dir = std::env::temp_dir().join(format!("pulsepad-test-nosave-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // A folder where the settings file should be: the rename fails.
+        std::fs::create_dir_all(dir.join("settings.ron").join("x")).unwrap();
+        let mut r = rig_with(dir.clone(), ControllerSnapshot::default(), &["Fake A"]);
+        r.app.handle_action(UiAction::SelectPreset(2));
+        let v = r.app.tick().clone();
+        assert_eq!(v.preset_index, 2, "the choice itself still applies");
+        assert!(v.status.starts_with("settings: "), "{}", v.status);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn controller_actions_reach_the_hub_client() {
         let mut r = rig(
@@ -820,9 +1030,16 @@ mod tests {
         let midi = FakeMidi {
             log: Log::default(),
             opened: Default::default(),
+            ports: vec!["Fake A".into()],
         };
         let dir = std::env::temp_dir().join(format!("pulsepad-test-nodev-{}", std::process::id()));
-        let (mut app, _rx) = HostApp::new(hub, Box::new(NoDevice), Box::new(midi), dir);
+        let (mut app, _rx) = HostApp::new(
+            hub,
+            Box::new(NoDevice),
+            Box::new(midi),
+            dir.join("presets"),
+            dir.join("settings.ron"),
+        );
         assert_eq!(app.tick().status, "audio: no audio output devices found");
     }
 
