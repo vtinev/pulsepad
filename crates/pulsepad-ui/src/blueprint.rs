@@ -8,6 +8,7 @@ use egui::{
     Stroke, Ui, Vec2,
 };
 use pulsepad_core::{ControlId, ControllerKind, ControllerSnapshot};
+use std::sync::OnceLock;
 
 pub const ASPECT: f32 = 520.0 / 250.0;
 
@@ -68,6 +69,8 @@ pub fn point_in_polygon(poly: &[Pos2], p: Pos2) -> bool {
 #[derive(Clone, Debug, Default)]
 pub struct Layout {
     pub shell: Vec<Pos2>,
+    /// Inner faceplate (DualSense / DualShock 4 only; empty for other controllers).
+    pub faceplate: Vec<Pos2>,
     pub seams: Vec<Vec<Pos2>>,
     pub slits: Vec<[Pos2; 2]>,
     /// Touchpad polygon (normalized), if the pad has one.
@@ -103,21 +106,15 @@ fn mirror(p: &[Pos2]) -> Vec<Pos2> {
     p.iter().rev().map(|q| Pos2::new(1.0 - q.x, q.y)).collect()
 }
 
-fn rect_c(c: Pos2, hw: f32, hh: f32) -> Shape {
-    Shape::Rect {
-        min: n(c.x - hw / ASPECT, c.y - hh),
-        max: n(c.x + hw / ASPECT, c.y + hh),
-    }
-}
-
 /// Wedge pointing in unit direction `(dx, dy)` from `c`, in height units.
 fn wedge(c: Pos2, dx: f32, dy: f32) -> Shape {
-    // canonical "up" wedge (x = sideways, y negative = outward)
+    // canonical "up" wedge (x = sideways, y negative = outward); |x| + 0.02 <= |y| keeps
+    // the four wedges apart.
     let canon = [
-        (-0.035f32, -0.03f32),
-        (0.035, -0.03),
-        (0.065, -0.14),
-        (-0.065, -0.14),
+        (-0.022f32, -0.045f32),
+        (0.022, -0.045),
+        (0.06, -0.14),
+        (-0.06, -0.14),
     ];
     let pts = canon
         .iter()
@@ -193,41 +190,112 @@ fn shoulders(
     ]
 }
 
+/// Tilted pill as a 4-point polygon `[top-left, top-right, bottom-right, bottom-left]`;
+/// `deg` > 0 leans the top towards +x. Sizes in height units.
+fn pill(c: Pos2, half_len: f32, half_w: f32, deg: f32) -> Vec<Pos2> {
+    let a = deg.to_radians();
+    let (ux, uy) = (a.sin(), -a.cos()); // long axis, pointing up
+    let (wx, wy) = (a.cos(), a.sin()); // across
+    let at = |l: f32, w: f32| off(c, ux * l + wx * w, uy * l + wy * w);
+    vec![
+        at(half_len, -half_w),
+        at(half_len, half_w),
+        at(-half_len, half_w),
+        at(-half_len, -half_w),
+    ]
+}
+
+/// Polygon with every corner rounded by `rad` height units (`steps` points per corner).
+fn rounded(corners: &[Pos2], rad: f32, steps: usize) -> Vec<Pos2> {
+    let h = |p: Pos2| Vec2::new(p.x * ASPECT, p.y);
+    let back = |v: Vec2| n(v.x / ASPECT, v.y);
+    let k = corners.len();
+    let mut out = Vec::new();
+    for i in 0..k {
+        let (prev, cur, next) = (
+            h(corners[(i + k - 1) % k]),
+            h(corners[i]),
+            h(corners[(i + 1) % k]),
+        );
+        let a = cur + (prev - cur).normalized() * rad;
+        let b = cur + (next - cur).normalized() * rad;
+        for j in 0..=steps {
+            let t = j as f32 / steps as f32;
+            let u = 1.0 - t;
+            out.push(back(a * (u * u) + cur * (2.0 * u * t) + b * (t * t)));
+        }
+    }
+    out
+}
+
 fn dualsense_layout(ds4: bool) -> Layout {
+    // Left half, from the top centre around the left grip to the bottom centre.
     let left = [
         bezier(n(0.5, 0.10), n(0.30, 0.085), n(0.2, 0.09), n(0.15, 0.13), 8),
         bezier(
             n(0.15, 0.13),
             n(0.06, 0.2),
-            n(0.04, 0.45),
+            n(0.035, 0.45),
             n(0.07, 0.75),
             10,
         ),
-        bezier(n(0.07, 0.75), n(0.09, 0.95), n(0.2, 0.98), n(0.25, 0.88), 8),
-        bezier(n(0.25, 0.88), n(0.3, 0.80), n(0.4, 0.78), n(0.5, 0.80), 8),
+        bezier(
+            n(0.07, 0.75),
+            n(0.08, 0.93),
+            n(0.17, 1.0),
+            n(0.23, 0.93),
+            10,
+        ),
+        bezier(
+            n(0.23, 0.93),
+            n(0.27, 0.86),
+            n(0.38, 0.83),
+            n(0.5, 0.845),
+            8,
+        ),
     ]
     .concat();
     let mut shell = left.clone();
     shell.extend(mirror(&left));
-    let seam_top = bezier(
-        n(0.17, 0.17),
-        n(0.35, 0.135),
-        n(0.65, 0.135),
-        n(0.83, 0.17),
-        16,
-    );
-    let seam_l = bezier(n(0.17, 0.17), n(0.11, 0.4), n(0.12, 0.6), n(0.14, 0.8), 10);
-    let seam_r: Vec<Pos2> = seam_l.iter().map(|p| n(1.0 - p.x, p.y)).collect();
-    let tp = if ds4 {
-        vec![n(0.40, 0.12), n(0.60, 0.12), n(0.585, 0.40), n(0.415, 0.40)]
+    // Inner faceplate: dips under the touchpad, wraps up under the shoulders.
+    let face_left = [
+        vec![n(0.5, 0.405)],
+        bezier(
+            n(0.42, 0.405),
+            n(0.37, 0.405),
+            n(0.33, 0.16),
+            n(0.16, 0.165),
+            10,
+        ),
+        bezier(
+            n(0.16, 0.165),
+            n(0.10, 0.30),
+            n(0.10, 0.62),
+            n(0.17, 0.78),
+            10,
+        ),
+        bezier(
+            n(0.17, 0.78),
+            n(0.21, 0.86),
+            n(0.33, 0.80),
+            n(0.5, 0.815),
+            10,
+        ),
+    ]
+    .concat();
+    let mut faceplate = face_left.clone();
+    faceplate.extend(mirror(&face_left));
+    let tp_corners = if ds4 {
+        [n(0.40, 0.12), n(0.60, 0.12), n(0.585, 0.40), n(0.415, 0.40)]
     } else {
-        vec![n(0.405, 0.13), n(0.595, 0.13), n(0.58, 0.37), n(0.42, 0.37)]
+        [n(0.405, 0.13), n(0.595, 0.13), n(0.58, 0.37), n(0.42, 0.37)]
     };
+    let tp = rounded(&tp_corners, 0.025, 4);
     let face_c = n(388.0 / 520.0, 0.348);
     let mut controls = vec![];
     controls.extend(face_cluster(face_c, 0.12, 0.055));
     controls.extend(dpad(n(1.0 - 388.0 / 520.0, 0.348)));
-    controls.extend(sticks(n(0.37, 0.70), n(0.63, 0.70)));
+    controls.extend(sticks(n(0.37, 0.68), n(0.63, 0.68)));
     let ps = Shape::Circle {
         c: n(0.5, 0.56),
         r: 0.03,
@@ -242,8 +310,16 @@ fn dualsense_layout(ds4: bool) -> Layout {
             },
         ));
     }
-    controls.push((ControlId::Create, rect_c(n(0.345, 0.19), 0.09, 0.03)));
-    controls.push((ControlId::Options, rect_c(n(0.655, 0.19), 0.09, 0.03)));
+    // Create / Options lean outwards like the touchpad sides.
+    let create = pill(n(0.345, 0.19), 0.045, 0.016, -20.0);
+    let options = vec![
+        n(1.0 - create[1].x, create[1].y),
+        n(1.0 - create[0].x, create[0].y),
+        n(1.0 - create[3].x, create[3].y),
+        n(1.0 - create[2].x, create[2].y),
+    ];
+    controls.push((ControlId::Create, Shape::Poly(create)));
+    controls.push((ControlId::Options, Shape::Poly(options)));
     controls.push((ControlId::Touch1X, Shape::Poly(tp.clone())));
     controls.extend(shoulders(
         (0.17, 0.31),
@@ -251,16 +327,15 @@ fn dualsense_layout(ds4: bool) -> Layout {
         (0.055, 0.115),
         (0.0, 0.05),
     ));
+    let slit = |x0: f32, x1: f32| [n(x0, tp_corners[0].y + 0.03), n(x1, tp_corners[3].y - 0.03)];
     Layout {
         shell,
-        seams: vec![seam_top, seam_l, seam_r],
+        faceplate,
+        seams: vec![],
         slits: if ds4 {
-            vec![[n(0.5, 0.085), n(0.5, 0.11)]]
+            vec![[n(0.47, 0.095), n(0.53, 0.095)]]
         } else {
-            vec![
-                [n(0.395, 0.14), n(0.395, 0.36)],
-                [n(0.605, 0.14), n(0.605, 0.36)],
-            ]
+            vec![slit(0.393, 0.408), slit(0.607, 0.592)]
         },
         touchpad: Some(tp),
         controls,
@@ -338,6 +413,7 @@ fn offset_stick_layout(pro: bool) -> Layout {
             n(0.8, 0.15),
             12,
         )],
+        faceplate: vec![],
         slits: vec![],
         touchpad: None,
         controls,
@@ -351,6 +427,101 @@ pub fn layout(kind: ControllerKind) -> Layout {
         ControllerKind::Xbox | ControllerKind::Generic => offset_stick_layout(false),
         ControllerKind::SwitchPro => offset_stick_layout(true),
     }
+}
+
+/// A layout with its fill triangles, built once per controller kind.
+struct Cached {
+    layout: Layout,
+    shell_tris: Vec<[u32; 3]>,
+    face_tris: Vec<[u32; 3]>,
+}
+
+fn cached(kind: ControllerKind) -> &'static Cached {
+    static CACHE: [OnceLock<Cached>; 4] = [const { OnceLock::new() }; 4];
+    let slot = match kind {
+        ControllerKind::DualSense | ControllerKind::DualSenseEdge => 0,
+        ControllerKind::DualShock4 => 1,
+        ControllerKind::Xbox | ControllerKind::Generic => 2,
+        ControllerKind::SwitchPro => 3,
+    };
+    CACHE[slot].get_or_init(|| {
+        let layout = layout(kind);
+        Cached {
+            shell_tris: triangulate(&layout.shell),
+            face_tris: triangulate(&layout.faceplate),
+            layout,
+        }
+    })
+}
+
+fn cross(a: Pos2, b: Pos2, c: Pos2) -> f32 {
+    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
+/// Ear-clipping triangulation of a simple polygon (either winding). Consecutive repeated
+/// points and collinear vertices are skipped; fewer than 3 points gives an empty list. Input
+/// that is not a simple polygon stops early instead of looping.
+pub fn triangulate(poly: &[Pos2]) -> Vec<[u32; 3]> {
+    let same = |a: Pos2, b: Pos2| (a.x - b.x).abs() < 1e-7 && (a.y - b.y).abs() < 1e-7;
+    let mut idx: Vec<usize> = Vec::with_capacity(poly.len());
+    for (i, p) in poly.iter().enumerate() {
+        if idx.last().is_none_or(|&j| !same(poly[j], *p)) {
+            idx.push(i);
+        }
+    }
+    while idx.len() > 1 && same(poly[idx[0]], poly[*idx.last().unwrap()]) {
+        idx.pop();
+    }
+    let mut out = Vec::new();
+    if idx.len() < 3 {
+        return out;
+    }
+    let mut area2 = 0.0;
+    for k in 0..idx.len() {
+        let (a, b) = (poly[idx[k]], poly[idx[(k + 1) % idx.len()]]);
+        area2 += a.x * b.y - b.x * a.y;
+    }
+    let sign = if area2 >= 0.0 { 1.0 } else { -1.0 };
+    while idx.len() > 3 {
+        let m = idx.len();
+        let mut clipped = false;
+        for i in 0..m {
+            let (ia, ib, ic) = (idx[(i + m - 1) % m], idx[i], idx[(i + 1) % m]);
+            let (a, b, c) = (poly[ia], poly[ib], poly[ic]);
+            let turn = cross(a, b, c) * sign;
+            if turn.abs() < 1e-12 {
+                idx.remove(i); // collinear: no area to lose
+                clipped = true;
+                break;
+            }
+            if turn < 0.0 {
+                continue; // reflex
+            }
+            let blocked = idx.iter().any(|&j| {
+                let p = poly[j];
+                if same(p, a) || same(p, b) || same(p, c) {
+                    return false;
+                }
+                let (d0, d1, d2) = (cross(a, b, p), cross(b, c, p), cross(c, a, p));
+                let s = sign;
+                d0 * s >= 0.0 && d1 * s >= 0.0 && d2 * s >= 0.0
+            });
+            if blocked {
+                continue;
+            }
+            out.push([ia as u32, ib as u32, ic as u32]);
+            idx.remove(i);
+            clipped = true;
+            break;
+        }
+        if !clipped {
+            break; // not a simple polygon
+        }
+    }
+    if idx.len() == 3 && cross(poly[idx[0]], poly[idx[1]], poly[idx[2]]).abs() >= 1e-12 {
+        out.push([idx[0] as u32, idx[1] as u32, idx[2] as u32]);
+    }
+    out
 }
 
 /// Largest rect of aspect [`ASPECT`] centred in `avail`.
@@ -378,11 +549,12 @@ pub fn hit_test_control(kind: ControllerKind, rect: Rect, pos: Pos2) -> Option<C
         (pos.x - r.min.x) / r.width(),
         (pos.y - r.min.y) / r.height(),
     );
-    layout(kind)
+    cached(kind)
+        .layout
         .controls
-        .into_iter()
+        .iter()
         .find(|(_, s)| s.contains(p))
-        .map(|(id, _)| id)
+        .map(|(id, _)| *id)
 }
 
 /// Activity `0..1` of a control in a snapshot (drives highlight / callouts).
@@ -455,6 +627,45 @@ fn poly_line(ui: &Ui, r: Rect, pts: &[Pos2], stroke: Stroke, closed: bool) {
     ui.painter().add(EShape::line(v, stroke));
 }
 
+/// Fill a cached triangulation of `pts` (normalized) in one mesh.
+fn fill_tris(ui: &Ui, r: Rect, pts: &[Pos2], tris: &[[u32; 3]], col: Color32) {
+    if tris.is_empty() {
+        return;
+    }
+    let mut mesh = egui::Mesh::default();
+    for &p in pts {
+        mesh.colored_vertex(to_px(r, p), col);
+    }
+    for t in tris {
+        mesh.add_triangle(t[0], t[1], t[2]);
+    }
+    ui.painter().add(EShape::mesh(mesh));
+}
+
+/// Pixel-space capsule around a 4-point pill `[tl, tr, br, bl]`: round ends of the short edges.
+fn capsule(v: &[Pos2]) -> Vec<Pos2> {
+    let top = v[0] + (v[1] - v[0]) * 0.5;
+    let bot = v[3] + (v[2] - v[3]) * 0.5;
+    let half_w = (v[1] - v[0]).length() * 0.5;
+    let axis = (top - bot).normalized();
+    let across = Vec2::new(-axis.y, axis.x);
+    let mut out = Vec::with_capacity(20);
+    let len = (top - bot).length();
+    let straight = (len * 0.5 - half_w).max(0.0);
+    let mid = bot + (top - bot) * 0.5;
+    for (end, dir) in [
+        (mid + axis * straight, axis),
+        (mid - axis * straight, -axis),
+    ] {
+        for i in 0..=8 {
+            let a = std::f32::consts::PI * (i as f32 / 8.0);
+            let side = if dir == axis { across } else { -across };
+            out.push(end + side * (a.cos() * half_w) + dir * (a.sin() * half_w));
+        }
+    }
+    out
+}
+
 fn glyph(ui: &Ui, id: ControlId, c: Pos2, rad: f32, col: Color32) {
     let s = Stroke::new(1.2, col);
     let k = rad * 0.45;
@@ -498,10 +709,16 @@ pub fn paint_blueprint(
 ) -> Option<ControlId> {
     let r = fit_rect(avail);
     let resp = ui.interact(r, ui.id().with("blueprint"), Sense::click());
-    let lay = layout(kind);
+    let cache = cached(kind);
+    let lay = &cache.layout;
     let live = snap.connected;
     let outline = Stroke::new(1.2, GRAPHITE);
+    fill_tris(ui, r, &lay.shell, &cache.shell_tris, MODULE_A);
+    fill_tris(ui, r, &lay.faceplate, &cache.face_tris, MODULE_B);
     poly_line(ui, r, &lay.shell, outline, true);
+    if !lay.faceplate.is_empty() {
+        poly_line(ui, r, &lay.faceplate, Stroke::new(1.0, BORDER), true);
+    }
     for s in &lay.seams {
         poly_line(ui, r, s, Stroke::new(1.0, BORDER), false);
     }
@@ -509,8 +726,10 @@ pub fn paint_blueprint(
         poly_line(ui, r, tp, Stroke::new(1.0, TEXT_DIM), true);
     }
     for sl in &lay.slits {
-        ui.painter()
-            .line_segment([to_px(r, sl[0]), to_px(r, sl[1])], Stroke::new(2.0, BORDER));
+        ui.painter().line_segment(
+            [to_px(r, sl[0]), to_px(r, sl[1])],
+            Stroke::new(2.0, GRAPHITE),
+        );
     }
     let px_h = r.height();
     let mut callouts: Vec<(ControlId, Pos2, f32)> = Vec::new();
@@ -534,28 +753,32 @@ pub fn paint_blueprint(
         let fill = if active {
             amber_alpha(0.14 + 0.45 * lvl)
         } else {
-            Color32::TRANSPARENT
+            MODULE_A
         };
         match shape {
             Shape::Circle { c, r: rad } => {
                 let (cp, rp) = (to_px(r, *c), rad * px_h);
-                ui.painter().circle(cp, rp, fill, stroke);
                 if matches!(id, ControlId::LeftStickX | ControlId::RightStickX) {
                     let (vx, vy) = if *id == ControlId::LeftStickX {
                         (snap.lx, snap.ly)
                     } else {
                         (snap.rx, snap.ry)
                     };
+                    // Well, knurled cap rim, concave centre.
+                    ui.painter().circle(cp, rp, CANVAS, stroke);
+                    let cap = if active { fill } else { MODULE_B };
                     ui.painter()
-                        .circle_stroke(cp, rp * 0.6, Stroke::new(1.0, BORDER));
-                    for i in 0..16 {
-                        let a = i as f32 / 16.0 * std::f32::consts::TAU;
+                        .circle(cp, rp * 0.8, cap, Stroke::new(1.0, GRAPHITE));
+                    for i in 0..28 {
+                        let a = i as f32 / 28.0 * std::f32::consts::TAU;
                         let d = Vec2::new(a.cos(), a.sin());
                         ui.painter().line_segment(
-                            [cp + d * rp * 0.88, cp + d * rp],
+                            [cp + d * rp * 0.66, cp + d * rp * 0.78],
                             Stroke::new(1.0, BORDER),
                         );
                     }
+                    ui.painter()
+                        .circle_stroke(cp, rp * 0.5, Stroke::new(1.0, BORDER));
                     if live {
                         let tip = cp
                             + Vec2::new(vx, vy).clamp(Vec2::splat(-1.0), Vec2::splat(1.0))
@@ -566,6 +789,7 @@ pub fn paint_blueprint(
                         ui.painter().circle_filled(tip, 3.0, col);
                     }
                 } else {
+                    ui.painter().circle(cp, rp, fill, stroke);
                     glyph(
                         ui,
                         *id,
@@ -573,10 +797,7 @@ pub fn paint_blueprint(
                         rp,
                         if active { AMBER_BRIGHT } else { TEXT_DIM },
                     );
-                    if matches!(
-                        id,
-                        ControlId::Ps | ControlId::Mute | ControlId::Create | ControlId::Options
-                    ) {
+                    if matches!(id, ControlId::Ps | ControlId::Mute) {
                         let t = match id {
                             ControlId::Ps => "PS",
                             ControlId::Mute => "M",
@@ -612,20 +833,6 @@ pub fn paint_blueprint(
                 } else if active {
                     ui.painter().rect_filled(rect, CornerRadius::same(2), fill);
                 }
-                if matches!(id, ControlId::Create | ControlId::Options) {
-                    let t = if *id == ControlId::Create {
-                        "CREATE"
-                    } else {
-                        "OPT"
-                    };
-                    ui.painter().text(
-                        rect.center(),
-                        Align2::CENTER_CENTER,
-                        t,
-                        FontId::monospace(7.5),
-                        TEXT_DIM,
-                    );
-                }
             }
             Shape::Poly(pts) => {
                 if *id == ControlId::Touch1X {
@@ -633,6 +840,24 @@ pub fn paint_blueprint(
                     if sel {
                         poly_line(ui, r, pts, Stroke::new(1.5, TEXT), true);
                     }
+                } else if pts.len() == 4 && matches!(id, ControlId::Create | ControlId::Options) {
+                    let v: Vec<Pos2> = pts.iter().map(|&p| to_px(r, p)).collect();
+                    ui.painter()
+                        .add(EShape::convex_polygon(capsule(&v), fill, stroke));
+                    // Label outside, below the pill.
+                    let below = Pos2::new((v[2].x + v[3].x) * 0.5, (v[2].y + v[3].y) * 0.5 + 8.0);
+                    let t = if *id == ControlId::Create {
+                        "CREATE"
+                    } else {
+                        "OPTIONS"
+                    };
+                    ui.painter().text(
+                        below,
+                        Align2::CENTER_CENTER,
+                        t,
+                        FontId::monospace(7.5),
+                        if active { AMBER_BRIGHT } else { TEXT_DIM },
+                    );
                 } else {
                     let v: Vec<Pos2> = pts.iter().map(|&p| to_px(r, p)).collect();
                     ui.painter().add(EShape::convex_polygon(v, fill, stroke));
@@ -644,8 +869,12 @@ pub fn paint_blueprint(
         }
     }
     if let (Some(tp), true) = (&lay.touchpad, live) {
-        let (minx, maxx) = (tp[0].x.min(tp[3].x), tp[1].x.max(tp[2].x));
-        let (miny, maxy) = (tp[0].y, tp[2].y);
+        let (minx, maxx) = tp
+            .iter()
+            .fold((f32::MAX, f32::MIN), |(a, b), p| (a.min(p.x), b.max(p.x)));
+        let (miny, maxy) = tp
+            .iter()
+            .fold((f32::MAX, f32::MIN), |(a, b), p| (a.min(p.y), b.max(p.y)));
         for (i, t) in snap.touch.iter().enumerate() {
             if !t.active {
                 continue;
@@ -827,6 +1056,179 @@ mod tests {
             hit_test_control(ControllerKind::DualSense, rect, Pos2::new(10.0, 117.0)),
             None
         );
+    }
+
+    fn poly_area(p: &[Pos2]) -> f32 {
+        let mut a = 0.0;
+        for i in 0..p.len() {
+            let (u, v) = (p[i], p[(i + 1) % p.len()]);
+            a += u.x * v.y - v.x * u.y;
+        }
+        (a * 0.5).abs()
+    }
+
+    fn tri_area(p: &[Pos2], tris: &[[u32; 3]]) -> f32 {
+        tris.iter()
+            .map(|t| poly_area(&[p[t[0] as usize], p[t[1] as usize], p[t[2] as usize]]))
+            .sum()
+    }
+
+    #[test]
+    fn triangulate_covers_concave_polygons() {
+        let l = [
+            n(0.0, 0.0),
+            n(2.0, 0.0),
+            n(2.0, 1.0),
+            n(1.0, 1.0),
+            n(1.0, 3.0),
+            n(0.0, 3.0),
+        ];
+        let tris = triangulate(&l);
+        assert_eq!(tris.len(), 4);
+        assert!((tri_area(&l, &tris) - poly_area(&l)).abs() < 0.01 * poly_area(&l));
+        // Clockwise order too.
+        let rev: Vec<Pos2> = l.iter().rev().copied().collect();
+        assert!((tri_area(&rev, &triangulate(&rev)) - poly_area(&rev)).abs() < 0.01 * 4.0);
+        for kind in [ControllerKind::DualSense, ControllerKind::Xbox] {
+            let lay = layout(kind);
+            let shell = &lay.shell;
+            let (got, want) = (tri_area(shell, &triangulate(shell)), poly_area(shell));
+            assert!(
+                (got - want).abs() < 0.01 * want,
+                "{kind:?} shell {got} vs {want}"
+            );
+        }
+        let face = layout(ControllerKind::DualSense).faceplate;
+        let got = tri_area(&face, &triangulate(&face));
+        assert!((got - poly_area(&face)).abs() < 0.01 * poly_area(&face));
+    }
+
+    #[test]
+    fn triangulate_handles_degenerate_input() {
+        assert!(triangulate(&[]).is_empty());
+        assert!(triangulate(&[n(0.0, 0.0), n(1.0, 0.0)]).is_empty());
+        // Repeated points (consecutive and not) and a bow-tie must return, not spin.
+        let rep = [
+            n(0.0, 0.0),
+            n(0.0, 0.0),
+            n(1.0, 0.0),
+            n(1.0, 1.0),
+            n(1.0, 1.0),
+            n(0.0, 1.0),
+            n(0.0, 0.0),
+        ];
+        assert!((tri_area(&rep, &triangulate(&rep)) - 1.0).abs() < 0.01);
+        let bow = [
+            n(0.0, 0.0),
+            n(1.0, 1.0),
+            n(1.0, 0.0),
+            n(0.0, 1.0),
+            n(0.5, 0.5),
+        ];
+        let _ = triangulate(&bow);
+        let line = [n(0.0, 0.0), n(1.0, 0.0), n(2.0, 0.0)];
+        assert!(tri_area(&line, &triangulate(&line)) < 1e-6);
+    }
+
+    fn shape_of(lay: &Layout, id: ControlId) -> &Shape {
+        &lay.controls.iter().find(|(i, _)| *i == id).unwrap().1
+    }
+
+    #[test]
+    fn dualsense_is_mirrored() {
+        let lay = layout(ControllerKind::DualSense);
+        let mean = |ids: &[ControlId]| {
+            let cs: Vec<Pos2> = ids.iter().map(|i| shape_of(&lay, *i).center()).collect();
+            n(
+                cs.iter().map(|c| c.x).sum::<f32>() / cs.len() as f32,
+                cs.iter().map(|c| c.y).sum::<f32>() / cs.len() as f32,
+            )
+        };
+        use ControlId::*;
+        let pairs: [(&[ControlId], &[ControlId]); 6] = [
+            (&[L1], &[R1]),
+            (&[L2], &[R2]),
+            (&[Create], &[Options]),
+            (&[LeftStickX], &[RightStickX]),
+            (
+                &[DpadUp, DpadDown, DpadLeft, DpadRight],
+                &[Cross, Circle, Square, Triangle],
+            ),
+            (&[Ps], &[Ps]),
+        ];
+        for (a, b) in pairs {
+            let (ca, cb) = (mean(a), mean(b));
+            assert!(
+                (ca.x - (1.0 - cb.x)).abs() < 0.005 && (ca.y - cb.y).abs() < 0.005,
+                "{a:?} {ca:?} vs {b:?} {cb:?}"
+            );
+        }
+        let shell = &lay.shell;
+        for p in shell {
+            let m = n(1.0 - p.x, p.y);
+            let d = shell
+                .iter()
+                .map(|q| (q.x - m.x).hypot(q.y - m.y))
+                .fold(f32::MAX, f32::min);
+            assert!(d < 0.005, "shell point {p:?} has no mirror");
+        }
+    }
+
+    #[test]
+    fn controls_do_not_overlap_and_sit_inside_the_shell() {
+        use ControlId::*;
+        for kind in [ControllerKind::DualSense, ControllerKind::DualShock4] {
+            let lay = layout(kind);
+            for gy in 0..250 {
+                for gx in 0..520 {
+                    let p = n((gx as f32 + 0.5) / 520.0, (gy as f32 + 0.5) / 250.0);
+                    let hits: Vec<ControlId> = lay
+                        .controls
+                        .iter()
+                        .filter(|(_, s)| s.contains(p))
+                        .map(|(i, _)| *i)
+                        .collect();
+                    assert!(hits.len() <= 1, "{kind:?} overlap at {p:?}: {hits:?}");
+                    if let Some(id) = hits.first() {
+                        if !matches!(id, L1 | R1 | L2 | R2) {
+                            assert!(
+                                point_in_polygon(&lay.shell, p),
+                                "{kind:?} {id:?} leaves the shell at {p:?}"
+                            );
+                        }
+                    }
+                    if point_in_polygon(&lay.faceplate, p) {
+                        assert!(
+                            point_in_polygon(&lay.shell, p),
+                            "{kind:?} faceplate leaves the shell at {p:?}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(!layout(ControllerKind::DualSense).faceplate.is_empty());
+        assert!(layout(ControllerKind::Xbox).faceplate.is_empty());
+    }
+
+    #[test]
+    fn create_and_options_are_tilted_pills() {
+        let lay = layout(ControllerKind::DualSense);
+        let tilt = |id| {
+            let Shape::Poly(p) = shape_of(&lay, id) else {
+                panic!("{id:?} is not a polygon");
+            };
+            assert_eq!(p.len(), 4, "{id:?}");
+            // Long axis: from the middle of the bottom edge to the middle of the top edge.
+            let top = n((p[0].x + p[1].x) * 0.5, (p[0].y + p[1].y) * 0.5);
+            let bot = n((p[2].x + p[3].x) * 0.5, (p[2].y + p[3].y) * 0.5);
+            let (dx, dy) = ((top.x - bot.x) * ASPECT, bot.y - top.y);
+            assert!(dy > 0.0, "{id:?} long axis must point up");
+            dx.atan2(dy).to_degrees()
+        };
+        let (c, o) = (tilt(ControlId::Create), tilt(ControlId::Options));
+        assert!((15.0..=25.0).contains(&c.abs()), "create {c}");
+        assert!((15.0..=25.0).contains(&o.abs()), "options {o}");
+        assert!(c * o < 0.0, "opposite directions: {c} {o}");
     }
 
     #[test]

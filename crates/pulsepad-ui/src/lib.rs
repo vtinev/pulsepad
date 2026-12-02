@@ -3,6 +3,8 @@
 pub mod blueprint;
 pub mod bridge;
 pub mod panels;
+#[cfg(test)]
+mod snapshot;
 pub mod state;
 pub mod theme;
 pub mod visualizer;
