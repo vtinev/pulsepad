@@ -7,7 +7,6 @@ use egui::{
     epaint::StrokeKind, Align2, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2,
 };
 use pulsepad_core::*;
-use std::collections::HashMap;
 
 /// GUI-only state that is not part of the engine (selection, dismissals, local control tuning).
 #[derive(Default)]
@@ -17,9 +16,6 @@ pub struct UiLocal {
     pub status_text: String,
     pub status_since: Option<std::time::Instant>,
     pub status_dismissed: bool,
-    pub curves: HashMap<ControlId, CurveKind>,
-    pub deadzone: HashMap<ControlId, f32>,
-    pub smoothing_ms: HashMap<ControlId, f32>,
     /// Pad currently held down by the mouse.
     pub audition: Option<usize>,
 }
@@ -657,12 +653,16 @@ fn inspector(ui: &mut Ui, local: &mut UiLocal, st: &UiViewState, out: &mut Vec<U
     };
     ui.label(RichText::new(control_name(ctl)).color(TEXT));
     let pad = pad_index(ctl);
-    let curve = local
-        .curves
-        .get(&ctl)
-        .copied()
-        .or_else(|| pad.and_then(|i| st.preset.pads.get(i)).map(|p| p.curve))
-        .unwrap_or_default();
+    let is_button = ctl.button_bit().is_some();
+    let shape = st.preset.shape_for(ctl);
+    let curve = match pad {
+        Some(i) => st.preset.pads.get(i).map(|p| p.curve).unwrap_or_default(),
+        None => shape.curve,
+    };
+    if is_button && pad.is_none() {
+        inspector_tail(ui, ctl, st, out);
+        return;
+    }
     // response curve graph with live dot
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 84.0), Sense::hover());
     let p = ui.painter();
@@ -695,31 +695,64 @@ fn inspector(ui: &mut Ui, local: &mut UiLocal, st: &UiViewState, out: &mut Vec<U
             .find(|(k, _)| std::mem::discriminant(k) == c)
             .map(|(k, _)| *k)
             .unwrap_or_default();
-        local.curves.insert(ctl, new);
-        out.push(UiAction::UpdateParam(match pad {
-            Some(i) => ParamChange::PadCurve { pad: i, curve: new },
-            None => ParamChange::ControlCurve {
-                control: ctl,
+        match pad {
+            Some(i) => out.push(UiAction::UpdateParam(ParamChange::PadCurve {
+                pad: i,
                 curve: new,
-            },
-        }));
+            })),
+            None => {
+                for &control in shape_group(ctl) {
+                    out.push(UiAction::UpdateParam(ParamChange::ControlCurve {
+                        control,
+                        curve: new,
+                    }));
+                }
+            }
+        }
     }
-    let dz = *local.deadzone.get(&ctl).unwrap_or(&0.05);
-    if let Some(v) = param_slider(ui, "Deadzone", dz, (0.0, 0.5), "", 2) {
-        local.deadzone.insert(ctl, v);
-        out.push(UiAction::UpdateParam(ParamChange::ControlDeadzone {
-            control: ctl,
-            value: v,
-        }));
+    if !is_button {
+        if let Some(v) = param_slider(ui, "Deadzone", shape.deadzone, (0.0, 0.5), "", 2) {
+            for &control in shape_group(ctl) {
+                out.push(UiAction::UpdateParam(ParamChange::ControlDeadzone {
+                    control,
+                    value: v,
+                }));
+            }
+        }
+        if let Some(v) = param_slider(ui, "Smooth", shape.smoothing_ms, (0.0, 200.0), "ms", 0) {
+            for &control in shape_group(ctl) {
+                out.push(UiAction::UpdateParam(ParamChange::ControlSmoothingMs {
+                    control,
+                    ms: v,
+                }));
+            }
+        }
     }
-    let sm = *local.smoothing_ms.get(&ctl).unwrap_or(&0.0);
-    if let Some(v) = param_slider(ui, "Smooth", sm, (0.0, 200.0), "ms", 0) {
-        local.smoothing_ms.insert(ctl, v);
-        out.push(UiAction::UpdateParam(ParamChange::ControlSmoothingMs {
-            control: ctl,
-            ms: v,
-        }));
+    inspector_tail(ui, ctl, st, out);
+}
+
+/// Controls edited together: both axes of a stick, all four touch axes.
+fn shape_group(ctl: ControlId) -> &'static [ControlId] {
+    use ControlId as C;
+    match ctl {
+        C::LeftStickX | C::LeftStickY => &[C::LeftStickX, C::LeftStickY],
+        C::RightStickX | C::RightStickY => &[C::RightStickX, C::RightStickY],
+        C::Touch1X | C::Touch1Y | C::Touch2X | C::Touch2Y => {
+            &[C::Touch1X, C::Touch1Y, C::Touch2X, C::Touch2Y]
+        }
+        C::L2 => &[C::L2],
+        C::R2 => &[C::R2],
+        C::GyroPitch => &[C::GyroPitch],
+        C::GyroRoll => &[C::GyroRoll],
+        C::GyroYaw => &[C::GyroYaw],
+        C::Shake => &[C::Shake],
+        _ => &[],
     }
+}
+
+/// Inspector rows after the response editor: L2/R2 adaptive trigger, pad MIDI note.
+fn inspector_tail(ui: &mut Ui, ctl: ControlId, st: &UiViewState, out: &mut Vec<UiAction>) {
+    let pad = pad_index(ctl);
     if matches!(ctl, ControlId::L2 | ControlId::R2) {
         let left = ctl == ControlId::L2;
         let cur = if left {

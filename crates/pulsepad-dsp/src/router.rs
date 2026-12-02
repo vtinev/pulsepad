@@ -12,7 +12,7 @@
 //! `AllNotesOff`, which implicitly silences anything that did not fit.
 use crate::scale::{apply_curve, QuantScale, ScaleQuantizer, SmallNoteSet};
 use pulsepad_core::{
-    ControlId, ControllerSnapshot, ModSource, ModTarget, PadRole, Preset, PAD_COUNT,
+    ControlId, ControlShape, ControllerSnapshot, ModSource, ModTarget, PadRole, Preset, PAD_COUNT,
 };
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -224,6 +224,8 @@ pub struct ControlRouter {
     touched: u32,
     /// Bitmask of targets to send again even if unchanged (after panic / preset change).
     resync: u32,
+    /// Per `ModSource` (index `as usize`): value after deadzone, curve and smoothing.
+    shaped: [f32; 15],
 }
 
 impl Default for ControlRouter {
@@ -289,7 +291,18 @@ impl ControlRouter {
             },
             touched: 0,
             resync: 0,
+            shaped: [0.0; 15],
         }
+    }
+
+    /// Forget per-control smoothing state (preset change; not on parameter updates).
+    pub fn reset_smoothing(&mut self) {
+        self.shaped = [0.0; 15];
+    }
+
+    /// Last shaped value of `s` (deadzone, curve, smoothing applied).
+    pub fn shaped_source(&self, s: ModSource) -> f32 {
+        self.shaped[s as usize]
     }
 
     pub fn active_note_count(&self) -> usize {
@@ -500,6 +513,25 @@ impl ControlRouter {
             }
         }
 
+        // Per-control response: deadzone, curve, then one-pole smoothing.
+        for src in ModSource::ALL.iter().skip(1) {
+            let i = *src as usize;
+            let shape = src
+                .control()
+                .map_or_else(ControlShape::default, |c| preset.shape_for(c));
+            let x = shape.shape(source_value(*src, &snap));
+            let tau = shape.smoothing_ms / 1000.0;
+            let a = if tau > 0.0 && dt_s.is_finite() && dt_s > 0.0 {
+                1.0 - (-dt_s / tau).exp()
+            } else if tau > 0.0 {
+                0.0
+            } else {
+                1.0
+            };
+            let y = self.shaped[i] + a * (x - self.shaped[i]);
+            self.shaped[i] = if y.is_finite() { y } else { 0.0 };
+        }
+
         // Mod matrix.
         let mut raw = [0.0f32; 32];
         for slot in preset.mod_slots.iter().take(16) {
@@ -507,7 +539,7 @@ impl ControlRouter {
                 continue;
             }
             if let Some(t) = mod_target_index(slot.target) {
-                raw[t] += source_value(slot.source, &snap) * finite(slot.depth);
+                raw[t] += self.shaped[slot.source as usize] * finite(slot.depth);
             }
         }
         let alpha = if dt_s.is_finite() && dt_s > 0.0 {
@@ -1150,5 +1182,71 @@ mod tests {
         }
         assert!(bal.values().all(|&c| c == 0), "{bal:?}");
         assert_eq!((r.active_note_count(), r.sounding_pads()), (0, 0));
+    }
+
+    fn volume_from_l2(shape: pulsepad_core::ControlShape) -> Preset {
+        let mut p = Preset::default();
+        p.mod_slots[0] = ModSlot {
+            enabled: true,
+            source: ModSource::L2,
+            target: ModTarget::Volume,
+            depth: 1.0,
+        };
+        p.control_shapes = vec![(ControlId::L2, shape)];
+        p
+    }
+
+    #[test]
+    fn deadzone_zeroes_small_trigger_pull() {
+        let p = volume_from_l2(pulsepad_core::ControlShape {
+            deadzone: 0.2,
+            ..Default::default()
+        });
+        let mut r = ControlRouter::new();
+        let mut b = buf();
+        let mut s = snap();
+        s.l2 = 0.1;
+        let mut v = 1.0;
+        for _ in 0..100 {
+            v = r
+                .process(&s, &p, 0.0026, &mut b)
+                .mod_value(ModTarget::Volume);
+        }
+        assert_eq!(v, 0.0);
+    }
+
+    #[test]
+    fn smoothing_slows_a_step() {
+        let p = volume_from_l2(pulsepad_core::ControlShape {
+            smoothing_ms: 100.0,
+            ..Default::default()
+        });
+        let mut r = ControlRouter::new();
+        let mut b = buf();
+        let mut s = snap();
+        let dt = 0.001;
+        for _ in 0..50 {
+            r.process(&s, &p, dt, &mut b);
+        }
+        s.l2 = 1.0;
+        let mut v = 0.0;
+        for _ in 0..100 {
+            v = r.process(&s, &p, dt, &mut b).mod_value(ModTarget::Volume);
+        }
+        assert!((0.55..=0.70).contains(&v), "after 100 ms: {v}");
+        // Without smoothing the same step is nearly complete.
+        let p0 = volume_from_l2(Default::default());
+        let mut r = ControlRouter::new();
+        for _ in 0..100 {
+            v = r.process(&s, &p0, dt, &mut b).mod_value(ModTarget::Volume);
+        }
+        assert!(v > 0.99, "{v}");
+        // Reset forgets the smoothed state.
+        let mut r = ControlRouter::new();
+        for _ in 0..100 {
+            r.process(&s, &p, dt, &mut b);
+        }
+        r.reset_smoothing();
+        assert_eq!(r.shaped_source(ModSource::L2), 0.0);
     }
 }

@@ -1,5 +1,5 @@
-use crate::controller::TriggerProfile;
-use crate::mapping::{CurveKind, ModSlot};
+use crate::controller::{ControlId, TriggerProfile};
+use crate::mapping::{ControlShape, CurveKind, ModSlot};
 use serde::{Deserialize, Serialize};
 
 pub const MOD_SLOT_COUNT: usize = 16;
@@ -202,7 +202,12 @@ pub struct Preset {
     pub lightbar_breathe: bool,
     /// Linear gain on the internal mix before the master FX (0..=8, default 1).
     pub output_gain: f32,
+    /// Response per analog control; controls not listed use `ControlShape::default()`.
+    pub control_shapes: Vec<(ControlId, ControlShape)>,
 }
+
+/// One entry per `ControlId` at most.
+pub const MAX_CONTROL_SHAPES: usize = 31;
 
 /// `output_gain` made safe: NaN/inf become 1, then clamp to `0..=8`.
 pub fn sanitize_output_gain(g: f32) -> f32 {
@@ -232,7 +237,25 @@ impl Preset {
             self.pads.push(default_pad(i));
         }
         self.output_gain = sanitize_output_gain(self.output_gain);
+        // Keep the last entry per control, in order of those last entries.
+        let mut shapes: Vec<(ControlId, ControlShape)> = Vec::new();
+        for (i, (c, sh)) in self.control_shapes.iter().enumerate() {
+            if !self.control_shapes[i + 1..].iter().any(|(d, _)| d == c) {
+                shapes.push((*c, sh.normalized()));
+            }
+        }
+        shapes.truncate(MAX_CONTROL_SHAPES);
+        self.control_shapes = shapes;
         self
+    }
+
+    /// Response of `control` (default if not set). Allocation-free.
+    pub fn shape_for(&self, control: ControlId) -> ControlShape {
+        self.control_shapes
+            .iter()
+            .rev()
+            .find(|(c, _)| *c == control)
+            .map_or_else(ControlShape::default, |(_, s)| s.normalized())
     }
 
     pub fn has_valid_lengths(&self) -> bool {
@@ -261,6 +284,7 @@ impl Default for Preset {
             lightbar_rgb: default_lightbar(),
             lightbar_breathe: false,
             output_gain: 1.0,
+            control_shapes: Vec::new(),
         }
     }
 }
@@ -325,6 +349,42 @@ mod tests {
         let mut big = Preset::default();
         big.output_gain = 100.0;
         assert_eq!(big.normalized().output_gain, 8.0);
+    }
+
+    #[test]
+    fn normalized_cleans_control_shapes() {
+        let mut p = Preset::default();
+        let sh = |dz: f32, ms: f32| ControlShape {
+            deadzone: dz,
+            smoothing_ms: ms,
+            ..Default::default()
+        };
+        p.control_shapes = vec![
+            (ControlId::L2, sh(0.9, 500.0)),
+            (ControlId::R2, sh(f32::NAN, f32::NAN)),
+            (ControlId::L2, sh(-1.0, -5.0)),
+        ];
+        let n = p.normalized();
+        assert_eq!(
+            n.control_shapes,
+            vec![(ControlId::R2, sh(0.0, 0.0)), (ControlId::L2, sh(0.0, 0.0))]
+        );
+        let mut p = Preset::default();
+        p.control_shapes = vec![(ControlId::L2, sh(0.9, 500.0))];
+        assert_eq!(p.normalized().control_shapes[0].1, sh(0.5, 200.0));
+        let mut big = Preset::default();
+        big.control_shapes = (0..1000)
+            .map(|_| (ControlId::Shake, sh(0.1, 0.0)))
+            .collect();
+        assert_eq!(big.normalized().control_shapes.len(), 1);
+        assert!(MAX_CONTROL_SHAPES >= 31);
+        let mut many = Preset::default();
+        many.control_shapes = vec![(ControlId::L2, ControlShape::default()); 40];
+        assert!(many.normalized().control_shapes.len() <= MAX_CONTROL_SHAPES);
+        assert_eq!(
+            Preset::default().shape_for(ControlId::L2),
+            ControlShape::default()
+        );
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Pure UI -> engine translation: [`ParamChange`] applied to a [`Preset`].
 use crate::state::ParamChange;
-use pulsepad_core::{Preset, MOD_SLOT_COUNT, PAD_COUNT};
+use pulsepad_core::{ControlId, ControlShape, Preset, MOD_SLOT_COUNT, PAD_COUNT};
 
 fn clamp(v: f32, lo: f32, hi: f32) -> f32 {
     if v.is_finite() {
@@ -10,13 +10,23 @@ fn clamp(v: f32, lo: f32, hi: f32) -> f32 {
     }
 }
 
+/// The stored response of `control`, created with defaults if missing.
+fn shape_mut(p: &mut Preset, control: ControlId) -> &mut ControlShape {
+    let i = match p.control_shapes.iter().rposition(|(c, _)| *c == control) {
+        Some(i) => i,
+        None => {
+            p.control_shapes.push((control, ControlShape::default()));
+            p.control_shapes.len() - 1
+        }
+    };
+    &mut p.control_shapes[i].1
+}
+
 /// Apply one UI edit to `p`. Returns `true` when the preset changed and must be re-sent to the
 /// engine.
 ///
-/// Not backed by preset data (returns `false`, documented gaps): `QuantizeLatch` (host UI state,
-/// the engine has no latch parameter) and the per-control `ControlCurve` / `ControlDeadzone` /
-/// `ControlSmoothingMs` (the preset schema stores curves per pad and per mod slot only). Indices
-/// out of range are ignored.
+/// Not backed by preset data (returns `false`): `QuantizeLatch` (host UI state, the engine has
+/// no latch parameter). Indices out of range are ignored.
 pub fn apply_param(p: &mut Preset, change: &ParamChange) -> bool {
     use ParamChange as C;
     let before = p.clone();
@@ -67,8 +77,12 @@ pub fn apply_param(p: &mut Preset, change: &ParamChange) -> bool {
             Some(c) => c.midi_note = (*note).min(127),
             None => return false,
         },
-        C::ControlCurve { .. } | C::ControlDeadzone { .. } | C::ControlSmoothingMs { .. } => {
-            return false
+        C::ControlCurve { control, curve } => shape_mut(p, *control).curve = *curve,
+        C::ControlDeadzone { control, value } => {
+            shape_mut(p, *control).deadzone = clamp(*value, 0.0, 0.5)
+        }
+        C::ControlSmoothingMs { control, ms } => {
+            shape_mut(p, *control).smoothing_ms = clamp(*ms, 0.0, 200.0)
         }
         C::TriggerProfile { left, profile } => {
             if *left {
@@ -183,13 +197,45 @@ mod tests {
         let mut p = Preset::default();
         let before = p.clone();
         assert!(!apply_param(&mut p, &ParamChange::QuantizeLatch(true)));
-        assert!(!apply_param(
+        assert_eq!(p, before);
+    }
+
+    #[test]
+    fn control_shape_changes_update_the_preset() {
+        let mut p = Preset::default();
+        let c = ControlId::L2;
+        assert!(apply_param(
             &mut p,
-            &ParamChange::ControlDeadzone {
-                control: ControlId::Cross,
-                value: 0.2
+            &ParamChange::ControlCurve {
+                control: c,
+                curve: CurveKind::Exp
             }
         ));
-        assert_eq!(p, before);
+        assert!(apply_param(
+            &mut p,
+            &ParamChange::ControlDeadzone {
+                control: c,
+                value: 0.9
+            }
+        ));
+        assert!(apply_param(
+            &mut p,
+            &ParamChange::ControlSmoothingMs {
+                control: c,
+                ms: 50.0
+            }
+        ));
+        assert_eq!(p.control_shapes.len(), 1);
+        let sh = p.shape_for(c);
+        assert_eq!(sh.curve, CurveKind::Exp);
+        assert_eq!(sh.deadzone, 0.5);
+        assert_eq!(sh.smoothing_ms, 50.0);
+        assert!(!apply_param(
+            &mut p,
+            &ParamChange::ControlSmoothingMs {
+                control: c,
+                ms: 50.0
+            }
+        ));
     }
 }

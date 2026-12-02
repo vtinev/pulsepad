@@ -231,6 +231,7 @@ impl AudioEngine {
 
     fn after_preset_change(&mut self) {
         self.clear_audition();
+        self.router.reset_smoothing();
         self.queue_release_all();
         self.router.block_held_pads(self.last_buttons);
         self.synth.panic();
