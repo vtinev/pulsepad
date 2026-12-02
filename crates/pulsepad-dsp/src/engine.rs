@@ -1,0 +1,766 @@
+//! Real-time audio engine: router -> poly synth + sample bank -> master FX -> limiter.
+//!
+//! RT rules for `process_block` (and `load_preset` / `swap_pad`): no allocation, no locks, no
+//! I/O, no FFT. Everything heap-backed is created in `AudioEngine::new`. Objects that must be
+//! freed (old preset, old sample buffer) are never dropped on the audio thread: they travel back
+//! through the [`Reclaimed`] ring for off-thread disposal. WAV decoding / preset construction
+//! happen off-thread; the audio thread only receives finished [`EngineCommand`]s.
+//!
+//! Preset switch policy: `load_preset` flushes the router (NoteOff for every sounding note +
+//! `AllNotesOff`, queued and emitted at the start of the next block), panics the synth and
+//! fades the sampler over ~4 ms (de-click). Pads still held when the preset changes stay
+//! **blocked until released** (they do not retrigger under the new preset), like a panic.
+use crate::fx::MasterFx;
+use crate::presets::factory_presets;
+use crate::router::{ControlRouter, MidiEvent};
+use crate::sampler::{generate_factory_kit, SampleBank, SampleBuffer};
+use crate::scale::{apply_curve, SmallNoteSet};
+use crate::synth::PolySynth;
+use pulsepad_core::{
+    ControllerSnapshot, HapticMode, ModTarget, OutputCommand, PadRole, Preset, SamplerParams,
+    SynthParams, FilterParams, FxParams, PAD_COUNT,
+};
+use std::f32::consts::TAU;
+
+const PENDING_CAP: usize = 300;
+const CMD_CAP: usize = 16;
+const RECLAIM_CAP: usize = 64;
+const DECLICK_S: f32 = 0.004;
+const SUB_LP_HZ: f32 = 120.0;
+const DB_FLOOR: f32 = -120.0;
+
+/// Work handed to the audio thread (build everything off-thread first).
+pub enum EngineCommand {
+    SwapPad { pad: usize, buf: SampleBuffer },
+    LoadPreset(Box<Preset>),
+}
+
+/// Objects returned from the audio thread to be dropped elsewhere.
+pub enum Reclaimed {
+    Sample(SampleBuffer),
+    Preset(Box<Preset>),
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct EngineTelemetry {
+    pub midi_count: usize,
+    pub midi_dropped: usize,
+    pub master_rms_db: f32,
+    pub master_peak_db: f32,
+    pub active_voices: u8,
+    /// Bit per non-idle synth voice.
+    pub voice_mask: u8,
+    /// Bit per pad that currently sounds.
+    pub pad_mask: u8,
+    pub panic_triggered: bool,
+    pub output: OutputCommand,
+}
+
+fn finite_or(v: f32, d: f32) -> f32 {
+    if v.is_finite() {
+        v
+    } else {
+        d
+    }
+}
+
+fn to_db(x: f32) -> f32 {
+    (20.0 * x.max(1e-6).log10()).max(DB_FLOOR)
+}
+
+pub struct AudioEngine {
+    sr: f32,
+    preset: Box<Preset>,
+    router: ControlRouter,
+    synth: PolySynth,
+    sampler: SampleBank,
+    fx: MasterFx,
+    fft_tx: rtrb::Producer<f32>,
+    cmd_rx: rtrb::Consumer<EngineCommand>,
+    cmd_tx: Option<rtrb::Producer<EngineCommand>>,
+    reclaim_tx: rtrb::Producer<Reclaimed>,
+    reclaim_rx: Option<rtrb::Consumer<Reclaimed>>,
+    pending: [MidiEvent; PENDING_CAP],
+    pending_n: usize,
+    pending_pos: usize,
+    prev_pads: u8,
+    synth_notes: [SmallNoteSet; PAD_COUNT],
+    last_buttons: u32,
+    fade_left: usize,
+    fade_total: usize,
+    drone_on: bool,
+    sub_lp: f32,
+    sub_lp_a: f32,
+    sub_env: f32,
+    hit_env: f32,
+    rms_env: f32,
+    breath_phase: f32,
+}
+
+impl AudioEngine {
+    /// `fft_tx` receives post-master mono samples (dropped silently when the ring is full).
+    pub fn new(sample_rate: f32, fft_tx: rtrb::Producer<f32>) -> Self {
+        let sr = if sample_rate.is_finite() && sample_rate > 1000.0 {
+            sample_rate
+        } else {
+            48_000.0
+        };
+        let (cmd_tx, cmd_rx) = rtrb::RingBuffer::new(CMD_CAP);
+        let (reclaim_tx, reclaim_rx) = rtrb::RingBuffer::new(RECLAIM_CAP);
+        let mut sampler = SampleBank::new(sr);
+        for (i, b) in generate_factory_kit(sr as u32).into_iter().enumerate() {
+            sampler.swap_pad(i, b);
+        }
+        let first = factory_presets().into_iter().next().unwrap_or_default();
+        let mut e = Self {
+            sr,
+            preset: Box::new(first),
+            router: ControlRouter::new(),
+            synth: PolySynth::new(sr),
+            sampler,
+            fx: MasterFx::new(sr),
+            fft_tx,
+            cmd_rx,
+            cmd_tx: Some(cmd_tx),
+            reclaim_tx,
+            reclaim_rx: Some(reclaim_rx),
+            pending: [MidiEvent::AllNotesOff { ch: 0 }; PENDING_CAP],
+            pending_n: 0,
+            pending_pos: 0,
+            prev_pads: 0,
+            synth_notes: [SmallNoteSet::default(); PAD_COUNT],
+            last_buttons: 0,
+            fade_left: 0,
+            fade_total: ((DECLICK_S * sr) as usize).max(1),
+            drone_on: false,
+            sub_lp: 0.0,
+            sub_lp_a: 1.0 - (-TAU * SUB_LP_HZ / sr).exp(),
+            sub_env: 0.0,
+            hit_env: 0.0,
+            rms_env: 0.0,
+            breath_phase: 0.0,
+        };
+        e.pending_n = 0;
+        e
+    }
+
+    /// Producer for [`EngineCommand`]s (hand to the UI/loader thread). Available once.
+    pub fn command_producer(&mut self) -> Option<rtrb::Producer<EngineCommand>> {
+        self.cmd_tx.take()
+    }
+
+    /// Consumer of objects the audio thread wants dropped elsewhere. Available once.
+    pub fn reclaim_consumer(&mut self) -> Option<rtrb::Consumer<Reclaimed>> {
+        self.reclaim_rx.take()
+    }
+
+    pub fn preset(&self) -> &Preset {
+        &self.preset
+    }
+
+    /// Replace a sampler pad; returns the old buffer (drop it off the audio thread).
+    pub fn swap_pad(&mut self, pad: usize, buf: SampleBuffer) -> SampleBuffer {
+        self.sampler.swap_pad(pad, buf)
+    }
+
+    /// Switch preset (stuck-note safe, see module docs). Returns the previous preset so the
+    /// caller can drop it off the audio thread.
+    pub fn load_preset(&mut self, preset: Preset) -> Preset {
+        let old = std::mem::replace(&mut *self.preset, preset);
+        self.after_preset_change();
+        old
+    }
+
+    fn after_preset_change(&mut self) {
+        // Compact unsent events, then queue the router flush behind them.
+        if self.pending_pos > 0 {
+            self.pending.copy_within(self.pending_pos..self.pending_n, 0);
+            self.pending_n -= self.pending_pos;
+            self.pending_pos = 0;
+        }
+        let w = self.router.release_all(&mut self.pending[self.pending_n..]);
+        self.pending_n += w;
+        self.router.block_held_pads(self.last_buttons);
+        self.synth.panic();
+        self.sampler.silence();
+        self.synth.set_pitch_ratio(1.0);
+        self.prev_pads = 0;
+        self.synth_notes = [SmallNoteSet::default(); PAD_COUNT];
+        self.drone_on = false;
+        self.hit_env = 0.0;
+        self.fade_left = if self.preset.mute_internal_audio { self.fade_total } else { 0 };
+    }
+
+    fn reclaim<T>(tx: &mut rtrb::Producer<Reclaimed>, item: T, wrap: impl FnOnce(T) -> Reclaimed) {
+        if let Err(rtrb::PushError::Full(v)) = tx.push(wrap(item)) {
+            // Room was checked beforehand; if it ever fails, leak rather than free on this thread.
+            std::mem::forget(v);
+        }
+    }
+
+    fn drain_commands(&mut self) {
+        while !self.reclaim_tx.is_full() {
+            match self.cmd_rx.pop() {
+                Ok(EngineCommand::SwapPad { pad, buf }) => {
+                    let old = self.sampler.swap_pad(pad, buf);
+                    Self::reclaim(&mut self.reclaim_tx, old, Reclaimed::Sample);
+                }
+                Ok(EngineCommand::LoadPreset(new)) => {
+                    let old = std::mem::replace(&mut self.preset, new);
+                    self.after_preset_change();
+                    Self::reclaim(&mut self.reclaim_tx, old, Reclaimed::Preset);
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
+    pub fn process_block(
+        &mut self,
+        snap: &ControllerSnapshot,
+        out_l: &mut [f32],
+        out_r: &mut [f32],
+        out_midi: &mut [MidiEvent],
+    ) -> EngineTelemetry {
+        self.drain_commands();
+        let n = out_l.len().min(out_r.len());
+        out_l[n..].iter_mut().for_each(|s| *s = 0.0);
+        out_r[n..].iter_mut().for_each(|s| *s = 0.0);
+        let dt = n as f32 / self.sr;
+
+        // Queued preset-switch flush goes out first so NoteOffs precede any new NoteOn.
+        let mut mc = 0;
+        while self.pending_pos < self.pending_n && mc < out_midi.len() {
+            out_midi[mc] = self.pending[self.pending_pos];
+            self.pending_pos += 1;
+            mc += 1;
+        }
+        if self.pending_pos >= self.pending_n {
+            self.pending_pos = 0;
+            self.pending_n = 0;
+        }
+        let frame = self.router.process(snap, &self.preset, dt, &mut out_midi[mc..]);
+        mc += frame.midi_count;
+        self.last_buttons = if snap.connected { snap.buttons } else { 0 };
+
+        let muted = self.preset.mute_internal_audio;
+        let dsp_on = !muted || self.fade_left > 0;
+
+        // Pad edges -> synth notes / sampler triggers / haptic hits.
+        let now = self.router.sounding_pads();
+        let (started, stopped) = (now & !self.prev_pads, self.prev_pads & !now);
+        self.prev_pads = now;
+        for i in 0..PAD_COUNT {
+            let bit = 1u8 << i;
+            if started & bit != 0 {
+                self.hit_env = 1.0;
+                if dsp_on {
+                    let (curve, role) = self
+                        .preset
+                        .pads
+                        .get(i)
+                        .map_or((Default::default(), PadRole::Synth), |p| (p.curve, p.role));
+                    let vel = apply_curve(0.8, 0.0, curve).clamp(0.01, 1.0);
+                    if role != PadRole::Sampler {
+                        let mut set = SmallNoteSet::default();
+                        for &note in self.router.pad_notes(i) {
+                            self.synth.note_on(note, vel);
+                            set.push(note);
+                        }
+                        self.synth_notes[i] = set;
+                    }
+                    if role != PadRole::Synth {
+                        self.sampler.trigger(i, vel);
+                    }
+                }
+            }
+            if stopped & bit != 0 {
+                let set = self.synth_notes[i];
+                for &note in set.as_slice() {
+                    self.synth.note_off(note);
+                }
+                self.synth_notes[i] = SmallNoteSet::default();
+            }
+        }
+
+        if !muted && !self.drone_on && !self.synth.is_panicking() {
+            if let Some(root) = self.preset.drone_note {
+                let root = root.min(115);
+                for off in [0u8, 7, 12] {
+                    self.synth.note_on(root + off, 0.6);
+                }
+                self.drone_on = true;
+            }
+        }
+
+        // Modulated parameters for this block (plain-old-data copies, no heap).
+        let mv = |t: ModTarget| frame.mod_value(t);
+        let p = &*self.preset;
+        let synth_p = SynthParams {
+            volume: (finite_or(p.synth.volume, 0.7) * (1.0 + mv(ModTarget::Volume))).clamp(0.0, 1.0),
+            ..p.synth.clone()
+        };
+        let filter_p = FilterParams {
+            cutoff_hz: finite_or(p.filter.cutoff_hz, 4000.0) * 2f32.powf(3.0 * mv(ModTarget::FilterCutoff)),
+            resonance: finite_or(p.filter.resonance, 0.2) + 0.5 * mv(ModTarget::FilterResonance),
+            drive: finite_or(p.filter.drive, 0.0) + mv(ModTarget::FilterDrive),
+            mode: p.filter.mode,
+            slope_24db: p.filter.slope_24db,
+        };
+        let crush = mv(ModTarget::Bitcrush).max(0.0);
+        let fx_p = FxParams {
+            bitcrush_bits: finite_or(p.fx.bitcrush_bits, 16.0) - 12.0 * crush,
+            bitcrush_rate: finite_or(p.fx.bitcrush_rate, 1.0) * (1.0 - 0.9 * crush),
+            delay_time_s: finite_or(p.fx.delay_time_s, 0.3) * 2f32.powf(mv(ModTarget::DelayTime)),
+            delay_feedback: finite_or(p.fx.delay_feedback, 0.3) + 0.5 * mv(ModTarget::DelayFeedback),
+            delay_wet: finite_or(p.fx.delay_wet, 0.1) + 0.5 * mv(ModTarget::DelayWet),
+            reverb_wet: finite_or(p.fx.reverb_wet, 0.1) + 0.5 * mv(ModTarget::ReverbWet),
+        };
+        let sampler_p = SamplerParams {
+            sample_path: None,
+            start: finite_or(p.sampler.start, 0.0) + 0.5 * mv(ModTarget::SamplerStart),
+            pitch_semitones: finite_or(p.sampler.pitch_semitones, 0.0)
+                + 12.0 * mv(ModTarget::SamplerPitch)
+                + 12.0 * mv(ModTarget::Pitch),
+        };
+        let pan = mv(ModTarget::Pan).clamp(-1.0, 1.0);
+        self.synth.set_pitch_ratio(2f32.powf(mv(ModTarget::Pitch)));
+
+        let (mut sum_sq, mut peak, mut lp_peak) = (0.0f32, 0.0f32, 0.0f32);
+        if dsp_on {
+            for i in 0..n {
+                let (sl, sr) = self.synth.next_stereo(&synth_p);
+                let (kl, kr) = self.sampler.next_stereo(&sampler_p);
+                let (mut l, mut r) = ((sl + kl) * 0.8, (sr + kr) * 0.8);
+                if pan > 0.0 {
+                    l *= 1.0 - pan;
+                } else {
+                    r *= 1.0 + pan;
+                }
+                let (mut ol, mut or) = self.fx.process_stereo(l, r, &filter_p, &fx_p);
+                if muted {
+                    let g = self.fade_left as f32 / self.fade_total as f32;
+                    self.fade_left = self.fade_left.saturating_sub(1);
+                    ol *= g;
+                    or *= g;
+                }
+                out_l[i] = ol;
+                out_r[i] = or;
+                let mono = (ol + or) * 0.5;
+                let _ = self.fft_tx.push(mono); // full ring: drop silently
+                sum_sq += mono * mono;
+                peak = peak.max(ol.abs()).max(or.abs());
+                self.sub_lp += self.sub_lp_a * (mono - self.sub_lp);
+                lp_peak = lp_peak.max(self.sub_lp.abs());
+            }
+            if muted && self.fade_left == 0 {
+                self.synth.reset();
+                self.sampler.reset();
+                self.fx.reset();
+                self.sub_lp = 0.0;
+            }
+        } else {
+            out_l[..n].iter_mut().for_each(|s| *s = 0.0);
+            out_r[..n].iter_mut().for_each(|s| *s = 0.0);
+        }
+        let rms = if n > 0 { (sum_sq / n as f32).sqrt() } else { 0.0 };
+
+        // Haptics.
+        self.sub_env = lp_peak.max(self.sub_env * (-dt / 0.12).exp());
+        let hit = self.hit_env;
+        self.hit_env *= (-dt / 0.08).exp();
+        let (rumble_low, rumble_high) = match self.preset.haptics {
+            HapticMode::Off => (0.0, 0.0),
+            HapticMode::SubBassFollower => ((self.sub_env * 3.0).min(1.0), 0.0),
+            HapticMode::PadHits => (hit * 0.5, hit * 0.8),
+        };
+
+        // Audio-reactive lightbar.
+        self.rms_env = rms.max(self.rms_env * (-dt / 0.25).exp());
+        let react = (self.rms_env * 3.0).min(1.0);
+        let level = if self.preset.lightbar_breathe {
+            self.breath_phase = (self.breath_phase + dt * TAU * 0.25) % TAU;
+            0.2 + 0.35 * (0.5 + 0.5 * self.breath_phase.sin()) + 0.45 * react
+        } else {
+            0.3 + 0.7 * react
+        };
+        let rgb = self.preset.lightbar_rgb.map(|c| (c as f32 * level).round().clamp(0.0, 255.0) as u8);
+
+        EngineTelemetry {
+            midi_count: mc,
+            midi_dropped: frame.dropped,
+            master_rms_db: to_db(rms),
+            master_peak_db: to_db(peak),
+            active_voices: (self.synth.active_voices() + self.sampler.active_voices()).min(255) as u8,
+            voice_mask: self.synth.voice_mask(),
+            pad_mask: now,
+            panic_triggered: frame.panic_triggered,
+            output: OutputCommand {
+                left_trigger: self.preset.l2_trigger,
+                right_trigger: self.preset.r2_trigger,
+                rumble_low,
+                rumble_high,
+                lightbar_rgb: rgb,
+                player_leds: 0,
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{factory_presets, MidiEvent};
+    use pulsepad_core::{ControlId, ControllerSnapshot, Preset};
+
+    const SR: f32 = 48_000.0;
+    const BLOCK: usize = 256;
+
+    fn engine() -> (AudioEngine, rtrb::Consumer<f32>) {
+        let (tx, rx) = rtrb::RingBuffer::new(1 << 16);
+        (AudioEngine::new(SR, tx), rx)
+    }
+    fn snap() -> ControllerSnapshot {
+        ControllerSnapshot { connected: true, ..Default::default() }
+    }
+    struct Out {
+        l: Vec<f32>,
+        r: Vec<f32>,
+        midi: Vec<MidiEvent>,
+    }
+    impl Out {
+        fn new() -> Self {
+            Self { l: vec![0.0; BLOCK], r: vec![0.0; BLOCK], midi: vec![MidiEvent::AllNotesOff { ch: 0 }; 256] }
+        }
+    }
+    fn block(e: &mut AudioEngine, s: &ControllerSnapshot, o: &mut Out) -> (EngineTelemetry, Vec<MidiEvent>) {
+        let t = e.process_block(s, &mut o.l, &mut o.r, &mut o.midi);
+        (t, o.midi[..t.midi_count].to_vec())
+    }
+    fn peak(o: &Out) -> f32 {
+        o.l.iter().chain(o.r.iter()).fold(0.0, |a, x| a.max(x.abs()))
+    }
+
+    #[test]
+    fn preset_07_outputs_exact_silence_but_midi_flows() {
+        let (mut e, mut rx) = engine();
+        e.load_preset(factory_presets()[6].clone());
+        let mut o = Out::new();
+        let mut s = snap();
+        let mut got_on = false;
+        for _ in 0..8 {
+            block(&mut e, &s, &mut o); // let the de-click window pass
+        }
+        while rx.pop().is_ok() {}
+        s.set_button(ControlId::Cross, true);
+        s.rx = 1.0;
+        for _ in 0..50 {
+            let (t, ev) = block(&mut e, &s, &mut o);
+            got_on |= ev.iter().any(|x| matches!(x, MidiEvent::NoteOn { .. }));
+            assert!(o.l.iter().chain(&o.r).all(|&x| x == 0.0));
+            assert_eq!(t.voice_mask, 0);
+        }
+        assert!(got_on);
+        assert!(rx.pop().is_err(), "muted engine pushes nothing to the FFT tap");
+    }
+
+    #[test]
+    fn preset_switch_with_held_chord_has_no_stuck_notes_and_blocks_retrigger() {
+        let (mut e, _rx) = engine();
+        let presets = factory_presets();
+        e.load_preset(presets[5].clone()); // 06 chords
+        let mut o = Out::new();
+        let mut s = snap();
+        s.set_button(ControlId::DpadUp, true);
+        s.set_button(ControlId::Triangle, true);
+        let mut on = std::collections::HashMap::<u8, i32>::new();
+        let mut track = |ev: &[MidiEvent]| {
+            for x in ev {
+                match x {
+                    MidiEvent::NoteOn { note, .. } => *on.entry(*note).or_default() += 1,
+                    MidiEvent::NoteOff { note, .. } => *on.entry(*note).or_default() -= 1,
+                    _ => {}
+                }
+            }
+        };
+        let mut sounded = false;
+        for _ in 0..40 {
+            let (t, ev) = block(&mut e, &s, &mut o);
+            track(&ev);
+            sounded |= peak(&o) > 0.01 && t.voice_mask != 0;
+        }
+        assert!(sounded);
+        e.load_preset(presets[1].clone()); // 02 (chords + kit) while buttons still held
+        let mut saw_all_off = false;
+        for _ in 0..400 {
+            let (t, ev) = block(&mut e, &s, &mut o); // still holding
+            saw_all_off |= ev.iter().any(|x| matches!(x, MidiEvent::AllNotesOff { .. }));
+            track(&ev);
+            assert_eq!(t.pad_mask, 0, "held pads blocked after preset switch");
+        }
+        assert!(saw_all_off);
+        assert!(on.values().all(|&c| c <= 0), "unbalanced NoteOn/NoteOff: {on:?}");
+        // after the de-click ramp and fx tails: nothing sounds
+        let (t, _) = block(&mut e, &s, &mut o);
+        assert_eq!((t.voice_mask, t.pad_mask, t.active_voices), (0, 0, 0));
+        assert!(peak(&o) < 1e-3, "tail {}", peak(&o));
+        // releasing and pressing again plays under the new preset
+        let rel = snap();
+        block(&mut e, &rel, &mut o);
+        s.set_button(ControlId::Triangle, false);
+        let (t, ev) = block(&mut e, &s, &mut o);
+        assert!(ev.iter().any(|x| matches!(x, MidiEvent::NoteOn { .. })));
+        assert_ne!(t.pad_mask, 0);
+    }
+
+    #[test]
+    fn load_preset_declicks_instead_of_cutting_instantly() {
+        let (mut e, _rx) = engine();
+        let presets = factory_presets();
+        e.load_preset(presets[5].clone());
+        let mut o = Out::new();
+        let mut s = snap();
+        s.set_button(ControlId::DpadUp, true);
+        for _ in 0..60 {
+            block(&mut e, &s, &mut o);
+        }
+        // switch to muted bridge: output must ramp, not step
+        let last = o.l[BLOCK - 1];
+        e.load_preset(presets[6].clone());
+        block(&mut e, &s, &mut o);
+        assert!((o.l[0] - last).abs() < 0.2);
+        assert!(o.l[BLOCK - 1] == 0.0);
+        for _ in 0..3 {
+            block(&mut e, &s, &mut o);
+            assert!(o.l.iter().chain(&o.r).all(|&x| x == 0.0));
+        }
+    }
+
+    #[test]
+    fn every_factory_preset_stays_finite_and_under_minus_0_3_dbfs_under_extreme_input() {
+        let mut seed = 7u32;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) as f32 / 8_388_608.0 - 1.0
+        };
+        for preset in factory_presets() {
+            let (mut e, _rx) = engine();
+            e.load_preset(preset.clone());
+            let mut o = Out::new();
+            for i in 0..(SR as usize * 3 / BLOCK) {
+                let mut s = snap();
+                s.lx = rnd() * 3.0;
+                s.ly = rnd() * 3.0;
+                s.rx = rnd() * 3.0;
+                s.ry = if i % 50 == 0 { f32::NAN } else { rnd() * 3.0 };
+                s.l2 = rnd().abs() * 2.0;
+                s.r2 = rnd().abs() * 2.0;
+                s.imu.pitch = rnd() * 50.0;
+                s.imu.roll = rnd() * 50.0;
+                s.imu.yaw = if i % 70 == 0 { f32::INFINITY } else { rnd() * 50.0 };
+                s.imu.shake = rnd().abs() * 9.0;
+                s.touch[0] = pulsepad_core::TouchPoint { active: i % 3 != 0, x: rnd(), y: rnd() };
+                s.touch[1] = pulsepad_core::TouchPoint { active: i % 5 != 0, x: rnd(), y: rnd() };
+                s.buttons = (rnd().to_bits() ^ (i as u32).wrapping_mul(2654435761)) & 0x1FFFF;
+                let t = e.process_block(&s, &mut o.l, &mut o.r, &mut o.midi);
+                assert!(o.l.iter().chain(&o.r).all(|x| x.is_finite() && x.abs() <= 0.97), "{}", preset.name);
+                assert!(t.master_peak_db.is_finite() && t.master_rms_db.is_finite());
+                assert!(t.master_peak_db <= -0.29, "{} {}", preset.name, t.master_peak_db);
+            }
+        }
+        // worst case: engine pushed to resonance 0.99, feedback 0.98, crush, all wets
+        let mut p = Preset::default();
+        p.filter.resonance = 0.99;
+        p.filter.drive = 1.0;
+        p.fx.delay_feedback = 0.98;
+        p.fx.bitcrush_bits = 3.0;
+        p.fx.delay_wet = 1.0;
+        p.fx.reverb_wet = 1.0;
+        p.synth.volume = 1.0;
+        let (mut e, _rx) = engine();
+        e.load_preset(p);
+        let mut o = Out::new();
+        let mut s = snap();
+        s.buttons = 0xFF;
+        for _ in 0..400 {
+            e.process_block(&s, &mut o.l, &mut o.r, &mut o.midi);
+            assert!(o.l.iter().chain(&o.r).all(|x| x.is_finite() && x.abs() <= 0.97));
+        }
+    }
+
+    #[test]
+    fn fft_tap_gets_mono_samples_and_never_blocks_when_full() {
+        let (tx, mut rx) = rtrb::RingBuffer::new(100);
+        let mut e = AudioEngine::new(SR, tx);
+        let mut o = Out::new();
+        let mut s = snap();
+        s.set_button(ControlId::DpadUp, true);
+        for _ in 0..20 {
+            e.process_block(&s, &mut o.l, &mut o.r, &mut o.midi); // overflows the 100-slot ring
+        }
+        let mut n = 0;
+        while rx.pop().is_ok() {
+            n += 1;
+        }
+        assert_eq!(n, 100);
+    }
+
+    #[test]
+    fn sampler_pad_press_sounds_and_sets_masks() {
+        let (mut e, _rx) = engine();
+        e.load_preset(factory_presets()[3].clone()); // 04: 8 sample pads
+        let mut o = Out::new();
+        let mut s = snap();
+        s.set_button(ControlId::Cross, true);
+        let (t, _) = block(&mut e, &s, &mut o);
+        assert_eq!(t.pad_mask & 1, 1);
+        let mut max = peak(&o);
+        for _ in 0..20 {
+            block(&mut e, &s, &mut o);
+            max = max.max(peak(&o));
+        }
+        assert!(max > 0.05);
+    }
+
+    #[test]
+    fn commands_swap_pads_and_presets_and_reclaim_old_buffers_off_thread() {
+        let (mut e, _rx) = engine();
+        let mut cmd = e.command_producer().unwrap();
+        let mut reclaim = e.reclaim_consumer().unwrap();
+        assert!(e.command_producer().is_none());
+        let buf = crate::SampleBuffer::new(vec![0.5; 1000], 48_000, 1, "custom");
+        cmd.push(EngineCommand::SwapPad { pad: 2, buf }).ok().unwrap();
+        cmd.push(EngineCommand::LoadPreset(Box::new(factory_presets()[4].clone()))).ok().unwrap();
+        let mut o = Out::new();
+        block(&mut e, &snap(), &mut o);
+        assert_eq!(e.preset().name, factory_presets()[4].name);
+        let mut kinds = (0, 0);
+        while let Ok(r) = reclaim.pop() {
+            match r {
+                Reclaimed::Sample(b) => {
+                    kinds.0 += 1;
+                    assert_eq!(b.name, "Metallic Hat");
+                }
+                Reclaimed::Preset(_) => kinds.1 += 1,
+            }
+        }
+        assert_eq!(kinds, (1, 1));
+        // invalid pad index comes straight back through the ring too
+        cmd.push(EngineCommand::SwapPad { pad: 99, buf: crate::SampleBuffer::empty() }).ok().unwrap();
+        block(&mut e, &snap(), &mut o);
+        assert!(matches!(reclaim.pop(), Ok(Reclaimed::Sample(_))));
+    }
+
+    #[test]
+    fn output_command_triggers_lightbar_and_haptics_follow_preset() {
+        let presets = factory_presets();
+        let (mut e, _rx) = engine();
+        e.load_preset(presets[5].clone());
+        let mut o = Out::new();
+        let mut s = snap();
+        let (idle, _) = block(&mut e, &s, &mut o);
+        assert_eq!(idle.output.left_trigger, presets[5].l2_trigger);
+        assert_ne!(idle.output.left_trigger, pulsepad_core::TriggerProfile::Off);
+        assert_eq!(idle.output.rumble_low + idle.output.rumble_high, 0.0);
+        s.set_button(ControlId::DpadUp, true);
+        let mut loud = idle;
+        for _ in 0..80 {
+            loud = block(&mut e, &s, &mut o).0;
+        }
+        let [r, g, b] = loud.output.lightbar_rgb;
+        assert!(r > g && g > b, "amber {r} {g} {b}");
+        // preset 05: sub-bass kick -> rumble; preset 04: pad hits -> rumble pulse then decays
+        let (mut e, _rx) = engine();
+        e.load_preset(presets[4].clone());
+        let mut s = snap();
+        s.set_button(ControlId::Cross, true); // sub kick sampler pad
+        let mut max_low = 0.0f32;
+        for _ in 0..60 {
+            max_low = max_low.max(block(&mut e, &s, &mut o).0.output.rumble_low);
+        }
+        assert!(max_low > 0.05, "{max_low}");
+        let (mut e, _rx) = engine();
+        e.load_preset(presets[3].clone());
+        let mut s = snap();
+        s.set_button(ControlId::Cross, true);
+        let hit = block(&mut e, &s, &mut o).0.output;
+        assert!(hit.rumble_high > 0.1);
+        for _ in 0..200 {
+            block(&mut e, &s, &mut o);
+        }
+        assert!(block(&mut e, &s, &mut o).0.output.rumble_high < 0.01);
+    }
+
+    #[test]
+    fn disconnected_controller_releases_everything() {
+        let (mut e, _rx) = engine();
+        e.load_preset(factory_presets()[5].clone());
+        let mut o = Out::new();
+        let mut s = snap();
+        s.set_button(ControlId::Cross, true);
+        block(&mut e, &s, &mut o);
+        s.connected = false;
+        let (t, ev) = block(&mut e, &s, &mut o);
+        assert!(ev.iter().any(|x| matches!(x, MidiEvent::NoteOff { .. })));
+        assert_eq!(t.pad_mask, 0);
+    }
+
+    // --- zero-allocation proof for process_block -------------------------------------------
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+    thread_local! {
+        static COUNTING: Cell<bool> = const { Cell::new(false) };
+        static ALLOCS: Cell<usize> = const { Cell::new(0) };
+    }
+    fn bump() {
+        COUNTING.with(|c| {
+            if c.get() {
+                ALLOCS.with(|a| a.set(a.get() + 1))
+            }
+        });
+    }
+    struct CountingAlloc;
+    unsafe impl GlobalAlloc for CountingAlloc {
+        unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+            bump();
+            System.alloc(l)
+        }
+        unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+            bump();
+            System.dealloc(p, l)
+        }
+        unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
+            bump();
+            System.realloc(p, l, n)
+        }
+    }
+    #[global_allocator]
+    static GLOBAL: CountingAlloc = CountingAlloc;
+
+    #[test]
+    fn process_block_and_preset_commands_never_allocate_or_free() {
+        let presets = factory_presets();
+        let (mut e, _rx) = engine();
+        let mut cmd = e.command_producer().unwrap();
+        let _reclaim = e.reclaim_consumer().unwrap();
+        let mut o = Out::new();
+        let boxes: Vec<Box<Preset>> = presets.iter().cloned().cycle().take(14).map(Box::new).collect();
+        let mut boxes = boxes.into_iter();
+        let mut s = snap();
+        s.rx = 0.7;
+        s.l2 = 0.5;
+        block(&mut e, &s, &mut o);
+        COUNTING.with(|c| c.set(true));
+        for i in 0..400 {
+            if i % 25 == 0 {
+                if let Some(b) = boxes.next() {
+                    cmd.push(EngineCommand::LoadPreset(b)).ok().unwrap();
+                }
+            }
+            s.buttons = if i % 7 < 4 { 0xFF } else { 0 };
+            e.process_block(&s, &mut o.l, &mut o.r, &mut o.midi);
+        }
+        COUNTING.with(|c| c.set(false));
+        assert_eq!(ALLOCS.with(|a| a.get()), 0, "audio path allocated/freed");
+    }
+}

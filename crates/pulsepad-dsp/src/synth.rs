@@ -203,7 +203,8 @@ impl PolySynth {
     }
 
     pub fn panic(&mut self) {
-        self.panicking = true;
+        // Nothing sounding: no ramp needed (and new notes must not be dropped).
+        self.panicking = self.voices.iter().any(|v| v.stage != Stage::Idle);
     }
 
     pub fn next_stereo(&mut self, params: &SynthParams) -> (f32, f32) {
