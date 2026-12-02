@@ -347,6 +347,7 @@ impl Worker {
             0.0
         };
         v.active_voices = self.last_tel.active_voices;
+        v.muted = self.last_tel.output.mute_led;
     }
 
     /// Test hook: (UpdateParams, LoadPreset) counts sent to the engine so far.

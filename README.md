@@ -133,6 +133,20 @@ its own notes on top of PulsePad. Choose "none" under Audio/MIDI to turn MIDI of
 note on / off; the Options + Create chord and the UI Panic button send note-offs and CC123.
 Not produced: 14-bit CCs, channel pressure, CLAP note expressions.
 
+## Controller buttons
+
+| Button | Action |
+| --- | --- |
+| ✕ ○ □ △, D-pad | The eight pads (click or hold them on the drawing to play them too) |
+| L1 / R1 (hold) | Pads one octave down / up, when the preset turns octave shift on |
+| L2 / R2, sticks, gyro, shake, touchpad position | Sound changes through the preset's mod matrix |
+| Touchpad press (hold) | Stutter at full depth |
+| Mute | App audio off / on; MIDI keeps playing and the button lights while off |
+| Options + Create (hold) | Panic: all notes off |
+| L3 | Latch on / off (standalone app) |
+| R3 | Arpeggiator on / off (standalone app) |
+| PS | Next preset (standalone app) |
+
 ## Controller support
 
 | Controller | Support |

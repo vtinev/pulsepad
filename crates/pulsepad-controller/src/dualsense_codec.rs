@@ -172,10 +172,11 @@ pub fn build_usb_output_02(cmd: &OutputCommand) -> [u8; 48] {
     o[0] = 0x02;
     // flag0: compat vibration, haptics select, right/left trigger effects.
     o[1] = 0x01 | 0x02 | 0x04 | 0x08;
-    // flag1: lightbar, release leds, player leds.
-    o[2] = 0x04 | 0x08 | 0x10;
+    // flag1: mute led, lightbar, release leds, player leds.
+    o[2] = 0x01 | 0x04 | 0x08 | 0x10;
     o[3] = byte(cmd.rumble_high);
     o[4] = byte(cmd.rumble_low);
+    o[9] = u8::from(cmd.mute_led);
     o[11..22].copy_from_slice(&encode_trigger_effect(cmd.right_trigger));
     o[22..33].copy_from_slice(&encode_trigger_effect(cmd.left_trigger));
     o[39] = 0x02; // lightbar setup
@@ -291,6 +292,19 @@ mod tests {
         assert_eq!(actual, expected);
         assert_eq!(pkt[24], 0x01); // left trigger spring mode (usb 22 + 2)
         assert_eq!(pkt[13], 0x05); // right trigger off
+    }
+
+    #[test]
+    fn mute_led_is_sent_over_usb_and_bluetooth() {
+        let on = OutputCommand {
+            mute_led: true,
+            ..Default::default()
+        };
+        let usb = build_usb_output_02(&on);
+        assert_eq!((usb[2] & 0x01, usb[9]), (0x01, 1));
+        assert_eq!(build_usb_output_02(&OutputCommand::default())[9], 0);
+        let bt = build_bt_output_31(&on, 0);
+        assert_eq!(bt[11], 1, "usb byte 9 is byte 11 of report 0x31");
     }
 
     #[test]

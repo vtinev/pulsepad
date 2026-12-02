@@ -752,13 +752,22 @@ fn glyph(ui: &Ui, id: ControlId, c: Pos2, rad: f32, col: Color32) {
 }
 
 /// Paint the blueprint into the fitted portion of `avail`; returns the control clicked this frame.
+/// Mouse input on the drawing this frame.
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct BlueprintInput {
+    /// Control clicked (press and release on it).
+    pub clicked: Option<ControlId>,
+    /// Control under the press while the button is held.
+    pub held: Option<ControlId>,
+}
+
 pub fn paint_blueprint(
     ui: &mut Ui,
     avail: Rect,
     kind: ControllerKind,
     snap: &ControllerSnapshot,
     selected: Option<ControlId>,
-) -> Option<ControlId> {
+) -> BlueprintInput {
     let r = fit_rect(avail);
     let resp = ui.interact(r, ui.id().with("blueprint"), Sense::click());
     let cache = cached(kind);
@@ -998,12 +1007,21 @@ pub fn paint_blueprint(
             );
         }
     }
-    if resp.clicked() {
-        if let Some(p) = resp.interact_pointer_pos() {
-            return hit_test_control(kind, avail, p);
-        }
+    let hit = |p: Pos2| hit_test_control(kind, avail, p);
+    if resp.hover_pos().and_then(hit).is_some() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    None
+    let held = if resp.is_pointer_button_down_on() {
+        ui.input(|i| i.pointer.press_origin()).and_then(hit)
+    } else {
+        None
+    };
+    let clicked = if resp.clicked() {
+        resp.interact_pointer_pos().and_then(hit)
+    } else {
+        None
+    };
+    BlueprintInput { clicked, held }
 }
 
 #[cfg(test)]

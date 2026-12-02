@@ -167,6 +167,8 @@ pub struct OutputCommand {
     pub rumble_high: f32,
     pub lightbar_rgb: [u8; 3],
     pub player_leds: u8,
+    /// The light on the DualSense mute button (on: the app's own audio is off).
+    pub mute_led: bool,
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]

@@ -107,6 +107,8 @@ pub struct AudioEngine {
     prev_pads: u8,
     synth_notes: [SmallNoteSet; PAD_COUNT],
     last_buttons: u32,
+    /// Toggled by the controller's Mute button: the app's own audio is off (MIDI still plays).
+    user_mute: bool,
     fade_left: usize,
     fade_total: usize,
     drone_on: bool,
@@ -167,6 +169,7 @@ impl AudioEngine {
             prev_pads: 0,
             synth_notes: [SmallNoteSet::default(); PAD_COUNT],
             last_buttons: 0,
+            user_mute: false,
             fade_left: 0,
             fade_total: ((DECLICK_S * sr) as usize).max(1),
             drone_on: false,
@@ -257,7 +260,7 @@ impl AudioEngine {
         self.silence_voices_state();
         self.drone_enabled = true;
         self.hit_env = 0.0;
-        self.fade_left = if self.preset.mute_internal_audio {
+        self.fade_left = if self.preset.mute_internal_audio || self.user_mute {
             self.fade_total
         } else {
             0
@@ -419,9 +422,19 @@ impl AudioEngine {
         let snap = &eff;
         let frame = self.router.process(snap, &self.preset, dt, room);
         mc += frame.midi_count;
-        self.last_buttons = if snap.connected { snap.buttons } else { 0 };
+        let buttons = if snap.connected { snap.buttons } else { 0 };
+        let mute_bit = pulsepad_core::ControlId::Mute
+            .button_bit()
+            .map_or(0, |b| 1u32 << b);
+        if buttons & !self.last_buttons & mute_bit != 0 {
+            self.user_mute = !self.user_mute;
+            if self.user_mute {
+                self.fade_left = self.fade_total;
+            }
+        }
+        self.last_buttons = buttons;
 
-        let muted = self.preset.mute_internal_audio;
+        let muted = self.preset.mute_internal_audio || self.user_mute;
         let dsp_on = !muted || self.fade_left > 0;
 
         // Modulated sample start, needed by this block's triggers.
@@ -540,7 +553,13 @@ impl AudioEngine {
         let gain = pulsepad_core::sanitize_output_gain(p.output_gain);
         let balance = finite_or(p.sampler.balance, 0.0).clamp(-1.0, 1.0);
         let (synth_g, sampler_g) = ((1.0 - balance).min(1.0), (1.0 + balance).min(1.0));
-        let stutter_amount = mv(ModTarget::Stutter);
+        // Pressing the touchpad stutters at full depth, on top of any mod slot.
+        let touch_click = if snap.button(pulsepad_core::ControlId::TouchClick) {
+            1.0
+        } else {
+            0.0
+        };
+        let stutter_amount = mv(ModTarget::Stutter).max(touch_click);
         let bpm = self.router.tempo(p.arp.normalized().bpm);
         let bpm = if bpm.is_finite() {
             bpm.clamp(20.0, 999.0)
@@ -648,6 +667,7 @@ impl AudioEngine {
                 rumble_high,
                 lightbar_rgb: rgb,
                 player_leds: 0,
+                mute_led: muted,
             },
         }
     }
@@ -1625,6 +1645,62 @@ mod tests {
             run_blocks(&mut e, &snap(), &mut o, 1, &mut t);
             assert!(!e.stutter.active(), "case {case}");
         }
+    }
+
+    #[test]
+    fn touchpad_click_stutters_without_a_mod_slot() {
+        let (mut e, _rx) = engine();
+        let mut o = Out::new();
+        let mut t = [0i32; 128];
+        let mut held = snap();
+        held.set_button(ControlId::Cross, true);
+        run_blocks(&mut e, &held, &mut o, 10, &mut t);
+        assert!(!e.stutter.active());
+        held.set_button(ControlId::TouchClick, true);
+        run_blocks(&mut e, &held, &mut o, 2, &mut t);
+        assert!(e.stutter.active(), "touchpad click turns stutter on");
+    }
+
+    #[test]
+    fn mute_button_toggles_internal_audio_and_its_light() {
+        let (mut e, _rx) = engine();
+        let mut o = Out::new();
+        // Audio and telemetry only (MIDI is checked elsewhere).
+        let run = |e: &mut AudioEngine, s: &ControllerSnapshot, o: &mut Out, n: usize| {
+            (0..n).map(|_| block(e, s, o).0).last().unwrap()
+        };
+        let mut held = snap();
+        held.set_button(ControlId::Cross, true);
+        let tel = run(&mut e, &held, &mut o, 20);
+        assert!(peak(&o) > 1e-3 && !tel.output.mute_led);
+        // Press Mute (held for several blocks: toggles once).
+        let mut mute = held;
+        mute.set_button(ControlId::Mute, true);
+        let tel = run(&mut e, &mute, &mut o, 20);
+        assert!(tel.output.mute_led);
+        assert!(peak(&o) < 1e-6, "silent once the fade is done");
+        // Release, then press another pad: it still plays (MIDI) while muted.
+        run(&mut e, &held, &mut o, 2);
+        let mut other = held;
+        other.set_button(ControlId::Circle, true);
+        let tel = run(&mut e, &other, &mut o, 5);
+        assert_ne!(tel.pad_mask & 0b10, 0, "pads still play (MIDI) while muted");
+        // Press again: sound and the light come back.
+        let mut unmute = other;
+        unmute.set_button(ControlId::Mute, true);
+        block(&mut e, &unmute, &mut o);
+        let tel = run(&mut e, &other, &mut o, 20);
+        assert!(!tel.output.mute_led);
+        let mut again = snap();
+        again.set_button(ControlId::Square, true);
+        run(&mut e, &snap(), &mut o, 2);
+        run(&mut e, &again, &mut o, 20);
+        assert!(peak(&o) > 1e-3, "audible again");
+        // A preset change keeps the user's choice.
+        block(&mut e, &mute, &mut o);
+        e.load_preset(Preset::default());
+        let tel = run(&mut e, &snap(), &mut o, 2);
+        assert!(tel.output.mute_led);
     }
 
     fn arp_preset() -> Preset {

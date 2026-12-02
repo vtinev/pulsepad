@@ -65,7 +65,10 @@ impl PulsePadUi {
             is_standalone,
             fft_rx,
             viz: Visualizer::new(48_000.0),
-            local: UiLocal::default(),
+            local: UiLocal {
+                standalone: is_standalone,
+                ..UiLocal::default()
+            },
             themed: false,
             report: LayoutReport::default(),
         }
@@ -168,14 +171,30 @@ impl PulsePadUi {
                 let vz = Rect::from_min_max(egui::pos2(area.left(), split), area.max)
                     .shrink2(Vec2::new(6.0, 6.0));
                 let kind = state.snapshot.kind;
-                if let Some(c) = blueprint::paint_blueprint(
+                let input = blueprint::paint_blueprint(
                     ui,
                     bp,
                     kind,
                     &state.snapshot,
                     self.local.selected_control,
-                ) {
+                );
+                if let Some(c) = input.clicked.or(input.held) {
                     self.local.selected_control = Some(c);
+                }
+                // Holding a pad on the drawing plays it, like the pad buttons on the left.
+                let focused = ui.input(|i| i.focused);
+                let pad = input.held.and_then(panels::pad_index).filter(|_| focused);
+                if pad != self.local.blueprint_audition {
+                    if let Some(prev) = self.local.blueprint_audition {
+                        actions.push(UiAction::AuditionPad {
+                            pad: prev,
+                            down: false,
+                        });
+                    }
+                    if let Some(p) = pad {
+                        actions.push(UiAction::AuditionPad { pad: p, down: true });
+                    }
+                    self.local.blueprint_audition = pad;
                 }
                 if visualizer::paint_visualizer(ui, vz, &self.viz) {
                     self.viz.mode = self.viz.mode.next();
@@ -393,6 +412,81 @@ mod tests {
             }
         }
         assert!(found, "no pad found in the left wing");
+    }
+
+    /// Holding a face button on the drawing plays its pad once and selects it.
+    #[test]
+    fn pressing_a_pad_on_the_drawing_auditions_it() {
+        let st = state(ControllerKind::DualSense);
+        let mut probe = PulsePadUi::new(false, rtrb::RingBuffer::<f32>::new(8).1);
+        run(&mut probe, DEFAULT_WINDOW, &st, RawInput::default());
+        let c = probe.report.center;
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, DEFAULT_WINDOW);
+        // Same split as `show`: the drawing fills the upper 58 % of the centre.
+        let bp = Rect::from_min_max(c.min, egui::pos2(c.right(), c.top() + c.height() * 0.58))
+            .shrink2(Vec2::new(6.0, 6.0));
+        let mut seen = std::collections::BTreeSet::new();
+        for want in panels::PAD_CONTROLS {
+            // Centre of the pixels that hit this control.
+            let hits: Vec<egui::Pos2> = (0..bp.height() as i32)
+                .flat_map(|y| (0..bp.width() as i32).map(move |x| (x, y)))
+                .map(|(x, y)| bp.min + Vec2::new(x as f32, y as f32))
+                .filter(|p| {
+                    blueprint::hit_test_control(ControllerKind::DualSense, bp, *p) == Some(want)
+                })
+                .collect();
+            assert!(!hits.is_empty(), "{want:?} is on the drawing");
+            let sum = hits.iter().fold(Vec2::ZERO, |a, p| a + p.to_vec2());
+            let pos = (sum / hits.len() as f32).to_pos2();
+            {
+                let mut u = PulsePadUi::new(false, rtrb::RingBuffer::<f32>::new(8).1);
+                let ctx = Context::default();
+                let mut a = Vec::new();
+                let mk = |events: Vec<Event>| RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                };
+                let btn = |pressed| Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                };
+                for ev in [
+                    vec![Event::PointerMoved(pos)],
+                    vec![btn(true)],
+                    vec![],
+                    vec![btn(false)],
+                    vec![],
+                ] {
+                    #[allow(deprecated)]
+                    let _ = ctx.run(mk(ev), |c| u.show(c, &st, &mut a));
+                }
+                let aud: Vec<_> = a
+                    .iter()
+                    .filter(|x| matches!(x, UiAction::AuditionPad { .. }))
+                    .cloned()
+                    .collect();
+                if let Some(UiAction::AuditionPad { pad, .. }) = aud.first().cloned() {
+                    assert_eq!(
+                        aud,
+                        vec![
+                            UiAction::AuditionPad { pad, down: true },
+                            UiAction::AuditionPad { pad, down: false }
+                        ],
+                        "at {pos:?}"
+                    );
+                    assert_eq!(u.selected_control(), Some(panels::PAD_CONTROLS[pad]));
+                    seen.insert(pad);
+                }
+            }
+        }
+        assert_eq!(
+            seen.len(),
+            pulsepad_core::PAD_COUNT,
+            "every pad is playable: {seen:?}"
+        );
     }
 
     #[test]

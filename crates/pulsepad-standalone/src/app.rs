@@ -16,7 +16,7 @@ use pulsepad_core::{PadSampleRef, Preset, PAD_COUNT};
 use pulsepad_dsp::{
     factory_presets, generate_factory_kit, EngineCommand, EngineTelemetry, PresetStore,
 };
-use pulsepad_ui::{AudioSettingsChange, ControllerEntry, UiAction, UiViewState};
+use pulsepad_ui::{AudioSettingsChange, ControllerEntry, ParamChange, UiAction, UiViewState};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -106,6 +106,8 @@ pub struct HostApp {
     save_rx: Receiver<SaveDone>,
     /// Bumped on every preset selection: a save that finishes later only adds to the list.
     preset_gen: u64,
+    /// Controller buttons at the last tick (for L3 / R3 / PS presses).
+    prev_buttons: u32,
     /// Every sample sent to the engine (pad, source file; empty for the factory sound).
     #[cfg(test)]
     swaps: Vec<(usize, PathBuf)>,
@@ -200,6 +202,7 @@ impl HostApp {
             save_tx,
             save_rx,
             preset_gen: 0,
+            prev_buttons: 0,
             #[cfg(test)]
             swaps: Vec::new(),
             audio_devices: Vec::new(),
@@ -641,6 +644,8 @@ impl HostApp {
                 }
             }
         }
+        let snap = self.ui_client.snapshot();
+        self.controller_buttons(&snap);
         if self.preset_dirty {
             self.queue_params();
         }
@@ -666,6 +671,30 @@ impl HostApp {
             self.peak = (l.max(self.peak.0 * 0.9), r.max(self.peak.1 * 0.9));
         }
         self.publish()
+    }
+
+    /// App-level controller buttons, on press: L3 latch, R3 arpeggiator, PS next preset.
+    /// (Mute and the touchpad click are handled by the engine.)
+    fn controller_buttons(&mut self, snap: &pulsepad_core::ControllerSnapshot) {
+        use pulsepad_core::ControlId;
+        let now = if snap.connected { snap.buttons } else { 0 };
+        let prev = std::mem::replace(&mut self.prev_buttons, now);
+        let pressed = |id: ControlId| {
+            id.button_bit()
+                .is_some_and(|b| now & !prev & (1u32 << b) != 0)
+        };
+        if pressed(ControlId::L3) {
+            let on = !self.preset.latch;
+            self.handle_action(UiAction::UpdateParam(ParamChange::QuantizeLatch(on)));
+        }
+        if pressed(ControlId::R3) {
+            let on = !self.preset.arp.enabled;
+            self.handle_action(UiAction::UpdateParam(ParamChange::ArpEnabled(on)));
+        }
+        if pressed(ControlId::Ps) && !self.presets.is_empty() {
+            let next = (self.preset_index + 1) % self.presets.len();
+            self.handle_action(UiAction::SelectPreset(next));
+        }
     }
 
     fn publish(&mut self) -> &UiViewState {
@@ -701,6 +730,7 @@ impl HostApp {
         v.visual.peak_l = self.peak.0;
         v.visual.peak_r = self.peak.1;
         v.visual.active_voices = self.last_telemetry.active_voices;
+        v.visual.muted = self.last_telemetry.output.mute_led;
         let base = self.current_midi.as_deref().unwrap_or(NO_MIDI_LABEL);
         v.midi_out_label = if err {
             format!("{base} (error)")
@@ -1325,6 +1355,38 @@ mod tests {
         assert!(!dir.join("presets").join("Broken.ron").exists());
         assert!(!r.app.tick().preset_names.iter().any(|n| n == "Broken"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn l3_r3_and_ps_toggle_latch_arp_and_step_presets() {
+        let mut r = rig("buttons", ControllerSnapshot::default());
+        let press = |r: &mut Rig, id: ControlId| {
+            let mut s = pressed(&[id]);
+            r.app.controller_buttons(&s);
+            r.app.controller_buttons(&s); // held: no repeat
+            s.set_button(id, false);
+            r.app.controller_buttons(&s);
+        };
+        let v = r.app.tick().clone();
+        let (latch, arp, n) = (v.preset.latch, v.preset.arp.enabled, v.preset_names.len());
+        press(&mut r, ControlId::L3);
+        assert_eq!(r.app.tick().preset.latch, !latch);
+        press(&mut r, ControlId::R3);
+        assert_eq!(r.app.tick().preset.arp.enabled, !arp);
+        press(&mut r, ControlId::L3);
+        assert_eq!(r.app.tick().preset.latch, latch);
+        press(&mut r, ControlId::Ps);
+        assert_eq!(r.app.tick().preset_index, 1);
+        for _ in 1..n {
+            press(&mut r, ControlId::Ps);
+        }
+        assert_eq!(r.app.tick().preset_index, 0, "wraps around");
+        // A disconnected controller presses nothing.
+        let mut gone = pressed(&[ControlId::Ps]);
+        gone.connected = false;
+        r.app.controller_buttons(&gone);
+        assert_eq!(r.app.tick().preset_index, 0);
+        let _ = std::fs::remove_dir_all(&r.dir);
     }
 
     #[test]

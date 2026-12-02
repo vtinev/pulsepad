@@ -18,6 +18,33 @@ pub struct UiLocal {
     pub status_dismissed: bool,
     /// Pad currently held down by the mouse.
     pub audition: Option<usize>,
+    /// Pad held down by the mouse on the controller drawing.
+    pub blueprint_audition: Option<usize>,
+    /// Running as the standalone app (L3 / R3 / PS only act there).
+    pub standalone: bool,
+}
+
+/// What a non-pad button does, for the Input Inspector.
+pub fn button_role(ctl: ControlId, standalone: bool) -> Option<&'static str> {
+    use ControlId::*;
+    let app_only = |s| {
+        if standalone {
+            s
+        } else {
+            "No action in the plugin"
+        }
+    };
+    Some(match ctl {
+        L1 => "Hold: pads one octave down (when Octave shift is on)",
+        R1 => "Hold: pads one octave up (when Octave shift is on)",
+        L3 => app_only("Press: latch on / off"),
+        R3 => app_only("Press: arpeggiator on / off"),
+        Ps => app_only("Press: next preset"),
+        Mute => "Press: app audio on / off (MIDI keeps playing; the button lights while off)",
+        TouchClick | Touch1X | Touch1Y => "Press and hold the touchpad: stutter at full depth",
+        Options | Create => "Hold Options + Create: panic (all notes off)",
+        _ => return None,
+    })
 }
 
 /// Pad `i` mirrors this physical control (`✕ ○ □ △` then D-pad `▲ ▼ ◀ ▶`); same order as the
@@ -299,14 +326,15 @@ pub fn header(
                 out.push(UiAction::Panic);
             }
             let peak = peak_dbfs(st.visual.peak_l.max(st.visual.peak_r));
-            ui.add_sized(
-                [62.0, 20.0],
-                egui::Label::new(
-                    RichText::new(format!("{peak:>5.1} dB"))
-                        .size(10.0)
-                        .color(TEXT),
-                ),
-            );
+            let readout = if st.visual.muted {
+                RichText::new("MUTED").size(10.0).color(AMBER_BRIGHT)
+            } else {
+                RichText::new(format!("{peak:>5.1} dB"))
+                    .size(10.0)
+                    .color(TEXT)
+            };
+            ui.add_sized([62.0, 20.0], egui::Label::new(readout))
+                .on_hover_text("Mute button on the controller: app audio off, MIDI still plays");
             stereo_meter(ui, st.visual.peak_l, st.visual.peak_r);
         });
     });
@@ -680,7 +708,7 @@ fn pad_bank(ui: &mut Ui, local: &mut UiLocal, st: &UiViewState, out: &mut Vec<Ui
 
 // ---------------------------------------------------------------- right wing
 
-fn pad_index(c: ControlId) -> Option<usize> {
+pub(crate) fn pad_index(c: ControlId) -> Option<usize> {
     PAD_CONTROLS.iter().position(|p| *p == c)
 }
 
@@ -701,6 +729,9 @@ fn inspector(ui: &mut Ui, local: &mut UiLocal, st: &UiViewState, out: &mut Vec<U
         return;
     };
     ui.label(RichText::new(control_name(ctl)).color(TEXT));
+    if let Some(role) = button_role(ctl, local.standalone) {
+        ui.label(RichText::new(role).size(10.0).color(LABEL));
+    }
     let pad = pad_index(ctl);
     let is_button = ctl.button_bit().is_some();
     let shape = st.preset.shape_for(ctl);
