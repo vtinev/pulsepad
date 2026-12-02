@@ -1,7 +1,7 @@
 //! `UiAction` -> parameter writes / worker messages (editor thread; not real-time).
 use crate::params::ParamWriter;
 use crate::shared::{Msg, Shared};
-use pulsepad_ui::{bridge::apply_param, ParamChange, UiAction};
+use pulsepad_ui::{bridge::apply_param, UiAction};
 
 /// Apply one editor action. Param-backed edits go through `w` (host-visible gestures); the rest
 /// of the preset (pad curves, trigger profiles ...) is edited in the persisted state. The worker
@@ -31,9 +31,7 @@ pub fn handle_action(shared: &Shared, w: &mut impl ParamWriter, action: UiAction
             let _ = shared.tx.send(Msg::DropWav { pad, path });
         }
         UiAction::UpdateParam(change) => {
-            if let ParamChange::QuantizeLatch(b) = change {
-                shared.view().quantize_latch = b;
-            } else if !params.write_change(w, &change) {
+            if !params.write_change(w, &change) {
                 apply_param(&mut params.lock_state().preset, &change);
             }
         }

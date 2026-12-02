@@ -47,7 +47,6 @@ pub fn create(
                 s.visual.peak_l = v.peak;
                 s.visual.peak_r = v.peak;
                 s.visual.active_voices = v.active_voices;
-                s.quantize_latch = v.quantize_latch;
                 s.status.clone_from(&v.status);
                 s.pad_sample_names.clone_from(&v.pad_sample_names);
                 user.ui.set_sample_rate(v.sample_rate);

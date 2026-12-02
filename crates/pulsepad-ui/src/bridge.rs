@@ -25,15 +25,20 @@ fn shape_mut(p: &mut Preset, control: ControlId) -> &mut ControlShape {
 /// Apply one UI edit to `p`. Returns `true` when the preset changed and must be re-sent to the
 /// engine.
 ///
-/// Not backed by preset data (returns `false`): `QuantizeLatch` (host UI state, the engine has
-/// no latch parameter). Indices out of range are ignored.
+/// Indices out of range are ignored.
 pub fn apply_param(p: &mut Preset, change: &ParamChange) -> bool {
     use ParamChange as C;
     let before = p.clone();
     match change {
         C::Scale(s) => p.scale = *s,
         C::RootNote(n) => p.root_note = (*n).min(127),
-        C::QuantizeLatch(_) => return false,
+        C::QuantizeLatch(b) => p.latch = *b,
+        C::ArpEnabled(b) => p.arp.enabled = *b,
+        C::ArpBpm(v) => p.arp.bpm = clamp(*v, 40.0, 300.0),
+        C::ArpDivision(d) => p.arp.division = *d,
+        C::ArpPattern(pt) => p.arp.pattern = *pt,
+        C::ArpGate(v) => p.arp.gate = clamp(*v, 0.1, 0.95),
+        C::ArpOctaves(n) => p.arp.octaves = (*n).clamp(1, 3),
         C::WaveMorph(v) => p.synth.wave_morph = clamp(*v, 0.0, 3.0),
         C::UnisonDetune(v) => p.synth.unison_detune_cents = clamp(*v, 0.0, 50.0),
         C::Attack(v) => p.synth.attack_s = clamp(*v, 0.001, 2.0),
@@ -196,8 +201,13 @@ mod tests {
     fn unbacked_params_do_not_touch_the_preset() {
         let mut p = Preset::default();
         let before = p.clone();
-        assert!(!apply_param(&mut p, &ParamChange::QuantizeLatch(true)));
-        assert_eq!(p, before);
+        assert!(apply_param(&mut p, &ParamChange::QuantizeLatch(true)));
+        assert!(p.latch);
+        assert!(apply_param(&mut p, &ParamChange::ArpOctaves(9)));
+        assert_eq!(p.arp.octaves, 3);
+        assert!(apply_param(&mut p, &ParamChange::ArpBpm(f32::NAN)));
+        assert_eq!(p.arp.bpm, 40.0);
+        assert_ne!(p, before);
     }
 
     #[test]

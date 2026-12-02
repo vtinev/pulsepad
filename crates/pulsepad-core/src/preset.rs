@@ -204,6 +204,85 @@ pub struct Preset {
     pub output_gain: f32,
     /// Response per analog control; controls not listed use `ControlShape::default()`.
     pub control_shapes: Vec<(ControlId, ControlShape)>,
+    /// Synth pads toggle: press once to hold, press again to release.
+    pub latch: bool,
+    pub arp: ArpParams,
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ArpDivision {
+    Quarter,
+    Eighth,
+    #[default]
+    Sixteenth,
+}
+
+impl ArpDivision {
+    /// Step length in beats.
+    pub fn beats(self) -> f32 {
+        match self {
+            ArpDivision::Quarter => 1.0,
+            ArpDivision::Eighth => 0.5,
+            ArpDivision::Sixteenth => 0.25,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ArpPattern {
+    #[default]
+    Up,
+    Down,
+    /// Up then down; the end notes are not repeated.
+    UpDown,
+}
+
+/// Arpeggiator over the held synth pads.
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ArpParams {
+    pub enabled: bool,
+    /// `40..=300`; a host tempo overrides it.
+    pub bpm: f32,
+    pub division: ArpDivision,
+    pub pattern: ArpPattern,
+    /// Note length as a fraction of a step, `0.1..=0.95`.
+    pub gate: f32,
+    /// `1..=3`.
+    pub octaves: u8,
+}
+
+impl Default for ArpParams {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bpm: 120.0,
+            division: ArpDivision::Sixteenth,
+            pattern: ArpPattern::Up,
+            gate: 0.5,
+            octaves: 1,
+        }
+    }
+}
+
+impl ArpParams {
+    /// Ranges enforced; NaN becomes the default.
+    pub fn normalized(self) -> Self {
+        let d = Self::default();
+        let fin = |v: f32, dv: f32, lo: f32, hi: f32| {
+            if v.is_finite() {
+                v.clamp(lo, hi)
+            } else {
+                dv
+            }
+        };
+        Self {
+            bpm: fin(self.bpm, d.bpm, 40.0, 300.0),
+            gate: fin(self.gate, d.gate, 0.1, 0.95),
+            octaves: self.octaves.clamp(1, 3),
+            ..self
+        }
+    }
 }
 
 /// One entry per `ControlId` at most.
@@ -246,6 +325,7 @@ impl Preset {
         }
         shapes.truncate(MAX_CONTROL_SHAPES);
         self.control_shapes = shapes;
+        self.arp = self.arp.normalized();
         self
     }
 
@@ -285,6 +365,8 @@ impl Default for Preset {
             lightbar_breathe: false,
             output_gain: 1.0,
             control_shapes: Vec::new(),
+            latch: false,
+            arp: ArpParams::default(),
         }
     }
 }
@@ -385,6 +467,25 @@ mod tests {
             Preset::default().shape_for(ControlId::L2),
             ControlShape::default()
         );
+    }
+
+    #[test]
+    fn arp_params_default_and_clamp() {
+        let json = serde_json::to_value(Preset::default()).unwrap();
+        let mut obj = json.as_object().unwrap().clone();
+        obj.remove("arp");
+        obj.remove("latch");
+        let p: Preset = serde_json::from_value(obj.into()).unwrap();
+        assert_eq!(p, Preset::default());
+        let mut p = Preset::default();
+        p.arp = ArpParams {
+            bpm: f32::NAN,
+            gate: 5.0,
+            octaves: 9,
+            ..Default::default()
+        };
+        let a = p.normalized().arp;
+        assert_eq!((a.bpm, a.gate, a.octaves), (120.0, 0.95, 3));
     }
 
     #[test]

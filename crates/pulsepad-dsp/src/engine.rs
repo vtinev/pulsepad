@@ -11,8 +11,9 @@
 //! fades the sampler over ~4 ms (de-click). Pads still held when the preset changes stay
 //! **blocked until released** (they do not retrigger under the new preset), like a panic.
 use crate::fx::MasterFx;
+use crate::performance::PadLatch;
 use crate::presets::factory_presets;
-use crate::router::{ControlRouter, MidiEvent, PAD_BUTTONS};
+use crate::router::{ControlRouter, MidiEvent, ARP_VELOCITY, PAD_BUTTONS};
 use crate::sampler::{generate_factory_kit, SampleBank, SampleBuffer};
 use crate::scale::{apply_curve, SmallNoteSet};
 use crate::synth::PolySynth;
@@ -125,6 +126,9 @@ pub struct AudioEngine {
     audition_up: u8,
     /// Samples left before an auditioned pad may be released.
     audition_hold: [u32; PAD_COUNT],
+    latch: PadLatch,
+    /// Arpeggiator note held on the internal synth.
+    arp_note: Option<u8>,
 }
 
 impl AudioEngine {
@@ -175,6 +179,8 @@ impl AudioEngine {
             audition: 0,
             audition_up: 0,
             audition_hold: [0; PAD_COUNT],
+            latch: PadLatch::default(),
+            arp_note: None,
         };
         e.pending_n = 0;
         e
@@ -201,6 +207,12 @@ impl AudioEngine {
 
     /// Switch preset (stuck-note safe, see module docs). Returns the previous preset so the
     /// caller can drop it off the audio thread.
+    /// Tempo from the host transport for the arpeggiator (`None`: the preset's bpm).
+    /// Non-finite values are ignored.
+    pub fn set_host_tempo(&mut self, bpm: Option<f32>) {
+        self.router.set_host_tempo(bpm);
+    }
+
     pub fn load_preset(&mut self, preset: Preset) -> Preset {
         let old = std::mem::replace(&mut *self.preset, preset);
         self.after_preset_change();
@@ -247,7 +259,9 @@ impl AudioEngine {
         };
     }
 
+    /// Drop pads held by mouse audition and by latch.
     fn clear_audition(&mut self) {
+        self.latch.clear();
         self.audition = 0;
         self.audition_up = 0;
         self.audition_hold = [0; PAD_COUNT];
@@ -273,6 +287,12 @@ impl AudioEngine {
                 }
             }
         }
+        // Latch after audition; a disconnected controller drops every latched pad.
+        if eff.connected {
+            eff.buttons = self.latch.apply(eff.buttons, &self.preset);
+        } else {
+            self.latch.clear();
+        }
         for i in 0..PAD_COUNT {
             let h = &mut self.audition_hold[i];
             *h = h.saturating_sub(frames as u32);
@@ -290,6 +310,7 @@ impl AudioEngine {
         self.prev_pads = self.router.sounding_pads();
         self.synth_notes = [SmallNoteSet::default(); PAD_COUNT];
         self.note_refs = [0; 128];
+        self.arp_note = None;
         self.drone_on = false;
     }
 
@@ -443,6 +464,20 @@ impl AudioEngine {
             }
         }
 
+        // Arpeggiator notes on the internal synth (Off before On).
+        if let Some(n) = frame.arp_off {
+            if self.arp_note == Some(n) {
+                self.release_note(n);
+                self.arp_note = None;
+            }
+        }
+        if let Some(n) = frame.arp_on {
+            if dsp_on && self.arp_note.is_none() {
+                self.acquire_note(n, ARP_VELOCITY);
+                self.arp_note = Some(n);
+            }
+        }
+
         if frame.panic_triggered {
             // Same audio-side work as a preset switch: ramp voices out, forget held notes and
             // flush delay/reverb tails behind a de-click ramp. Drone stays off until a preset load.
@@ -579,7 +614,7 @@ impl AudioEngine {
             active_voices: (self.synth.active_voices() + self.sampler.active_voices()).min(255)
                 as u8,
             voice_mask: self.synth.voice_mask(),
-            pad_mask: now,
+            pad_mask: now | self.router.arp_pads(),
             panic_triggered: frame.panic_triggered,
             output: OutputCommand {
                 left_trigger: self.preset.l2_trigger,
@@ -1394,5 +1429,186 @@ mod tests {
                 "preset {n:02} peak {pk}: {report:?}"
             );
         }
+    }
+
+    /// Per-note NoteOn minus NoteOff over `ev`, added to `tally`.
+    fn tally_notes(tally: &mut [i32; 128], ev: &[MidiEvent]) {
+        for x in ev {
+            match x {
+                MidiEvent::NoteOn { note, .. } => tally[*note as usize] += 1,
+                MidiEvent::NoteOff { note, .. } => tally[*note as usize] -= 1,
+                MidiEvent::AllNotesOff { .. } => {}
+                _ => {}
+            }
+            assert!(
+                tally.iter().all(|&t| (0..=1).contains(&t)),
+                "{x:?}: {tally:?}"
+            );
+        }
+    }
+
+    fn run_blocks(
+        e: &mut AudioEngine,
+        s: &ControllerSnapshot,
+        o: &mut Out,
+        n: usize,
+        tally: &mut [i32; 128],
+    ) -> EngineTelemetry {
+        let mut last = None;
+        for _ in 0..n {
+            let (t, ev) = block(e, s, o);
+            tally_notes(tally, &ev);
+            last = Some(t);
+        }
+        last.unwrap()
+    }
+
+    fn update(e: &mut AudioEngine, p: &Preset) {
+        e.command_producer_for_test()
+            .push(EngineCommand::UpdateParams(Box::new(p.clone())))
+            .ok()
+            .unwrap();
+    }
+
+    fn latched_preset() -> Preset {
+        let mut p = Preset::default();
+        p.latch = true;
+        p
+    }
+
+    #[test]
+    fn latch_holds_until_pressed_again() {
+        let (mut e, _rx) = engine();
+        e.load_preset(latched_preset());
+        let mut o = Out::new();
+        let mut t = [0i32; 128];
+        let mut down = snap();
+        down.set_button(ControlId::Cross, true);
+        run_blocks(&mut e, &down, &mut o, 3, &mut t);
+        let tel = run_blocks(&mut e, &snap(), &mut o, 10, &mut t);
+        assert_eq!(tel.pad_mask, 1, "released pad stays latched");
+        run_blocks(&mut e, &down, &mut o, 3, &mut t);
+        let tel = run_blocks(&mut e, &snap(), &mut o, 10, &mut t);
+        assert_eq!(tel.pad_mask, 0);
+        assert!(t.iter().all(|&x| x == 0));
+    }
+
+    #[test]
+    fn latch_ends_on_off_panic_preset_change_and_disconnect() {
+        for case in 0..4 {
+            let (mut e, _rx) = engine();
+            e.load_preset(latched_preset());
+            let mut o = Out::new();
+            let mut t = [0i32; 128];
+            let mut down = snap();
+            down.set_button(ControlId::Cross, true);
+            down.set_button(ControlId::DpadUp, true);
+            run_blocks(&mut e, &down, &mut o, 3, &mut t);
+            assert_ne!(run_blocks(&mut e, &snap(), &mut o, 3, &mut t).pad_mask, 0);
+            let idle = match case {
+                0 => {
+                    update(&mut e, &Preset::default());
+                    snap()
+                }
+                1 => {
+                    e.command_producer_for_test()
+                        .push(EngineCommand::Panic)
+                        .ok()
+                        .unwrap();
+                    snap()
+                }
+                2 => {
+                    e.load_preset(latched_preset());
+                    snap()
+                }
+                _ => ControllerSnapshot::default(),
+            };
+            let tel = run_blocks(&mut e, &idle, &mut o, 20, &mut t);
+            assert_eq!(tel.pad_mask, 0, "case {case}");
+            assert!(t.iter().all(|&x| x == 0), "case {case}: {t:?}");
+            // Reconnecting does not bring latched notes back.
+            let tel = run_blocks(&mut e, &snap(), &mut o, 5, &mut t);
+            assert_eq!(tel.pad_mask, 0, "case {case}");
+        }
+    }
+
+    fn arp_preset() -> Preset {
+        let mut p = Preset::default();
+        p.arp.enabled = true;
+        // Cross is a Both pad on the same note as DpadUp (an arp pad).
+        p.pads[0].role = pulsepad_core::PadRole::Both;
+        p.pads[0].midi_note = p.pads[4].midi_note;
+        p
+    }
+
+    #[test]
+    fn arp_midi_balanced() {
+        for case in 0..4 {
+            let (mut e, _rx) = engine();
+            e.load_preset(arp_preset());
+            let mut o = Out::new();
+            let mut t = [0i32; 128];
+            let mut ons = 0;
+            let mut held = snap();
+            held.set_button(ControlId::DpadUp, true);
+            held.set_button(ControlId::DpadDown, true);
+            if case == 3 {
+                held.set_button(ControlId::Cross, true);
+            }
+            for _ in 0..60 {
+                let (tel, ev) = block(&mut e, &held, &mut o);
+                ons += notes(&ev).0;
+                tally_notes(&mut t, &ev);
+                assert_eq!(tel.pad_mask & 0b11_0000, 0b11_0000, "arp pads shown");
+            }
+            assert!(ons >= 2, "case {case}: arp played {ons}");
+            let idle = match case {
+                1 => {
+                    e.command_producer_for_test()
+                        .push(EngineCommand::Panic)
+                        .ok()
+                        .unwrap();
+                    held
+                }
+                2 => {
+                    let mut p = arp_preset();
+                    p.arp.enabled = false;
+                    update(&mut e, &p);
+                    run_blocks(&mut e, &held, &mut o, 5, &mut t);
+                    snap()
+                }
+                _ => snap(),
+            };
+            run_blocks(&mut e, &idle, &mut o, 20, &mut t);
+            run_blocks(&mut e, &snap(), &mut o, 20, &mut t);
+            assert!(t.iter().all(|&x| x == 0), "case {case}: {t:?}");
+            assert_eq!(e.note_refs.iter().map(|&r| r as u32).sum::<u32>(), 0);
+        }
+    }
+
+    #[test]
+    fn host_tempo_overrides_preset_bpm() {
+        let count = |host: Option<f32>| {
+            let (mut e, _rx) = engine();
+            e.load_preset(arp_preset());
+            e.set_host_tempo(host);
+            let mut o = Out::new();
+            let mut s = snap();
+            s.set_button(ControlId::DpadUp, true);
+            (0..(4.0 * SR) as usize / BLOCK)
+                .map(|_| notes(&block(&mut e, &s, &mut o).1).0)
+                .sum::<usize>()
+        };
+        let base = count(None); // preset 120 bpm
+        let fast = count(Some(240.0));
+        assert!(fast as f32 > base as f32 * 1.7, "{base} vs {fast}");
+        let mut nan = {
+            let (mut e, _rx) = engine();
+            e.set_host_tempo(Some(240.0));
+            e.set_host_tempo(Some(f32::NAN));
+            e
+        };
+        let _ = &mut nan;
+        assert_eq!(nan.router.host_bpm_for_test(), Some(240.0));
     }
 }

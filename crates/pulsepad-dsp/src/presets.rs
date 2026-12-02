@@ -248,6 +248,14 @@ pub fn factory_presets() -> Vec<Preset> {
             ]),
             pads: pads([36, 37, 38, 39, 36, 39, 41, 43], [S, S, S, S, Y, Y, Y, Y]),
             lightbar_rgb: [120, 255, 60],
+            arp: pulsepad_core::ArpParams {
+                enabled: true,
+                bpm: 125.0,
+                division: pulsepad_core::ArpDivision::Sixteenth,
+                pattern: pulsepad_core::ArpPattern::Up,
+                gate: 0.5,
+                octaves: 1,
+            },
             ..base.clone()
         },
         // 06 Full scale keyboard of 7th chords; L1/R1 shift octaves; breathing amber lightbar.

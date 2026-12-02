@@ -621,6 +621,12 @@ impl PulsePadParams {
                 None => return false,
             },
             C::QuantizeLatch(_)
+            | C::ArpEnabled(_)
+            | C::ArpBpm(_)
+            | C::ArpDivision(_)
+            | C::ArpPattern(_)
+            | C::ArpGate(_)
+            | C::ArpOctaves(_)
             | C::PadCurve { .. }
             | C::PadNote { .. }
             | C::ControlCurve { .. }

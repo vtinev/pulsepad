@@ -1,8 +1,8 @@
 //! Data crossing the UI boundary: view state in, [`UiAction`]s out. The UI never mutates the
 //! engine directly; Task 8/9 bridges translate actions into engine / `nih-plug` param writes.
 use pulsepad_core::{
-    ControlId, ControllerSnapshot, CurveKind, HapticMode, ModSource, ModTarget, PermissionHint,
-    Preset, ScaleKind, TriggerProfile, VisualState,
+    ArpDivision, ArpPattern, ControlId, ControllerSnapshot, CurveKind, HapticMode, ModSource,
+    ModTarget, PermissionHint, Preset, ScaleKind, TriggerProfile, VisualState,
 };
 use std::path::PathBuf;
 
@@ -28,7 +28,6 @@ pub struct UiViewState {
     pub permission_hint: PermissionHint,
     pub visual: VisualState,
     pub midi_out_label: String,
-    pub quantize_latch: bool,
     pub audio_output_devices: Vec<String>,
     pub current_output_device: Option<String>,
     pub buffer_size: u32,
@@ -46,7 +45,14 @@ pub struct UiViewState {
 pub enum ParamChange {
     Scale(ScaleKind),
     RootNote(u8),
+    /// Sets `Preset::latch`.
     QuantizeLatch(bool),
+    ArpEnabled(bool),
+    ArpBpm(f32),
+    ArpDivision(ArpDivision),
+    ArpPattern(ArpPattern),
+    ArpGate(f32),
+    ArpOctaves(u8),
     WaveMorph(f32),
     UnisonDetune(f32),
     Attack(f32),

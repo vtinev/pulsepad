@@ -232,6 +232,9 @@ impl Plugin for PulsePadPlugin {
             return ProcessStatus::Normal;
         };
         let panic = self.shared.panic_flag.swap(false, Ordering::AcqRel);
+        // The host tempo drives the arpeggiator when the host reports one.
+        rt.engine
+            .set_host_tempo(context.transport().tempo.map(|t| t as f32));
         rt.run_block(panic, buffer.as_slice(), |ev| context.send_event(ev));
         ProcessStatus::KeepAlive
     }

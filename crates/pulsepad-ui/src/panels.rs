@@ -231,9 +231,9 @@ pub fn header(
                             octave * 12 + new_pc,
                         )));
                     }
-                    if chip(ui, "Q/ARP LATCH", st.quantize_latch).clicked() {
+                    if chip(ui, "LATCH", st.preset.latch).clicked() {
                         out.push(UiAction::UpdateParam(ParamChange::QuantizeLatch(
-                            !st.quantize_latch,
+                            !st.preset.latch,
                         )));
                     }
                     ui.label(
@@ -731,6 +731,69 @@ fn inspector(ui: &mut Ui, local: &mut UiLocal, st: &UiViewState, out: &mut Vec<U
     inspector_tail(ui, ctl, st, out);
 }
 
+/// ARP chip; when on, division and pattern chips plus BPM, Gate and Octaves sliders.
+fn arp_controls(ui: &mut Ui, arp: &ArpParams, out: &mut Vec<UiAction>) {
+    ui.horizontal_wrapped(|ui| {
+        if chip(ui, "ARP", arp.enabled).clicked() {
+            out.push(UiAction::UpdateParam(ParamChange::ArpEnabled(!arp.enabled)));
+        }
+        if !arp.enabled {
+            return;
+        }
+        for (d, name) in [
+            (ArpDivision::Quarter, "1/4"),
+            (ArpDivision::Eighth, "1/8"),
+            (ArpDivision::Sixteenth, "1/16"),
+        ] {
+            if chip(ui, name, arp.division == d).clicked() {
+                out.push(UiAction::UpdateParam(ParamChange::ArpDivision(d)));
+            }
+        }
+        for (pt, name) in [
+            (ArpPattern::Up, "UP"),
+            (ArpPattern::Down, "DN"),
+            (ArpPattern::UpDown, "UP/DN"),
+        ] {
+            if chip(ui, name, arp.pattern == pt).clicked() {
+                out.push(UiAction::UpdateParam(ParamChange::ArpPattern(pt)));
+            }
+        }
+    });
+    if !arp.enabled {
+        return;
+    }
+    param(
+        ui,
+        out,
+        "BPM",
+        arp.bpm,
+        (40.0, 300.0),
+        "",
+        0,
+        ParamChange::ArpBpm,
+    );
+    param(
+        ui,
+        out,
+        "Gate",
+        arp.gate,
+        (0.1, 0.95),
+        "",
+        2,
+        ParamChange::ArpGate,
+    );
+    param(
+        ui,
+        out,
+        "Octaves",
+        arp.octaves as f32,
+        (1.0, 3.0),
+        "",
+        0,
+        |v| ParamChange::ArpOctaves(v.round() as u8),
+    );
+}
+
 /// Controls edited together: both axes of a stick, all four touch axes.
 fn shape_group(ctl: ControlId) -> &'static [ControlId] {
     use ControlId as C;
@@ -950,6 +1013,7 @@ pub fn rack(ui: &mut Ui, st: &UiViewState, out: &mut Vec<UiAction>) -> Vec<(Rect
                 2,
                 ParamChange::SubLevel,
             );
+            arp_controls(ui, &p.arp, out);
         }));
         reports.push(bay(&mut cols[1], 1, |ui| {
             module_header(ui, "Bay 02 - Filter + Drive");

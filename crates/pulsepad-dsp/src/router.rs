@@ -10,9 +10,11 @@
 //! keeps the note in the active table until it can be emitted. Panic /
 //! `release_all` emit NoteOffs while keeping one slot for the final
 //! `AllNotesOff`, which implicitly silences anything that did not fit.
+use crate::performance::{Arp, ArpFrame, NotePool};
 use crate::scale::{apply_curve, QuantScale, ScaleQuantizer, SmallNoteSet};
 use pulsepad_core::{
-    ControlId, ControlShape, ControllerSnapshot, ModSource, ModTarget, PadRole, Preset, PAD_COUNT,
+    ControlId, ControlShape, ControllerSnapshot, ModSource, ModTarget, PadConfig, PadRole, Preset,
+    PAD_COUNT,
 };
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -69,6 +71,10 @@ pub struct RouterFrame {
     pub dropped: usize,
     /// Smoothed modulation per target, indexed by `mod_target_index`. Range -1..=1.
     pub mod_values: [f32; 32],
+    /// Arpeggiator note to start on the internal synth this frame (after `arp_off`).
+    pub arp_on: Option<u8>,
+    /// Arpeggiator note to stop on the internal synth this frame.
+    pub arp_off: Option<u8>,
 }
 
 impl RouterFrame {
@@ -98,6 +104,8 @@ pub fn mod_target_index(t: ModTarget) -> Option<usize> {
 }
 
 const CH: u8 = 0;
+/// Velocity of arpeggiated notes.
+pub const ARP_VELOCITY: f32 = 0.8;
 /// Controller button of each pad, in pad order.
 pub const PAD_BUTTONS: [ControlId; PAD_COUNT] = [
     ControlId::Cross,
@@ -226,6 +234,14 @@ pub struct ControlRouter {
     resync: u32,
     /// Per `ModSource` (index `as usize`): value after deadzone, curve and smoothing.
     shaped: [f32; 15],
+    arp: Arp,
+    /// Note the arpeggiator sent a MIDI NoteOn for (it owns the NoteOff).
+    arp_owned: Option<u8>,
+    /// Arp NoteOff that did not fit in the buffer; sent before anything else next frame.
+    arp_off_pending: Option<u8>,
+    /// Pads feeding the arpeggiator.
+    arp_pads: u8,
+    host_bpm: Option<f32>,
 }
 
 impl Default for ControlRouter {
@@ -292,7 +308,30 @@ impl ControlRouter {
             touched: 0,
             resync: 0,
             shaped: [0.0; 15],
+            arp: Arp::default(),
+            arp_owned: None,
+            arp_off_pending: None,
+            arp_pads: 0,
+            host_bpm: None,
         }
+    }
+
+    /// Host tempo for the arpeggiator (`None`: use the preset's bpm). Non-finite is ignored.
+    pub fn set_host_tempo(&mut self, bpm: Option<f32>) {
+        match bpm {
+            Some(b) if !b.is_finite() => {}
+            b => self.host_bpm = b,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn host_bpm_for_test(&self) -> Option<f32> {
+        self.host_bpm
+    }
+
+    /// Pads currently feeding the arpeggiator.
+    pub fn arp_pads(&self) -> u8 {
+        self.arp_pads
     }
 
     /// Forget per-control smoothing state (preset change; not on parameter updates).
@@ -331,6 +370,11 @@ impl ControlRouter {
     /// for the latter. State is cleared once `AllNotesOff` is emitted.
     fn flush_all(&mut self, out: &mut Out) {
         self.resync = self.touched;
+        // Arp notes are active notes: the loop below sends their NoteOff.
+        self.arp.clear();
+        self.arp_owned = None;
+        self.arp_off_pending = None;
+        self.arp_pads = 0;
         for note in 0..128u8 {
             if self.is_active(note) && out.has_room_beyond_reserve() {
                 out.push(MidiEvent::NoteOff { ch: CH, note });
@@ -390,7 +434,7 @@ impl ControlRouter {
         let cur = self.pad_notes[i];
         let mut left = SmallNoteSet::default();
         for &note in cur.as_slice() {
-            if self.note_held_elsewhere(i, note) {
+            if self.note_held_elsewhere(i, note) || self.arp_owned == Some(note) {
                 continue;
             }
             if out.push(MidiEvent::NoteOff { ch: CH, note }) {
@@ -481,6 +525,9 @@ impl ControlRouter {
         } else {
             0
         };
+        let arp_on = preset.arp.enabled;
+        let mut pool = NotePool::default();
+        let mut arp_pads = 0u8;
         let mut synth_degree = 0usize;
         for (i, b) in PAD_BUTTONS.iter().enumerate() {
             let cfg = preset.pads.get(i);
@@ -494,10 +541,8 @@ impl ControlRouter {
             }
             let want = pressed && self.blocked & (1 << i) == 0;
             let sounding = self.pad_notes[i].len > 0;
-            if want && !sounding {
-                let pad = &preset.pads[i];
-                let vel = apply_curve(0.8, 0.0, pad.curve).clamp(0.01, 1.0);
-                let set = if scale.is_chord() && pad.role != PadRole::Sampler {
+            let note_set = |pad: &PadConfig| {
+                if scale.is_chord() && pad.role != PadRole::Sampler {
                     let mut s = ScaleQuantizer::notes_for_pad(root, scale, octave as i8, degree);
                     s.len = s.len.min(4);
                     s
@@ -506,10 +551,73 @@ impl ControlRouter {
                     let mut s = SmallNoteSet::default();
                     s.push(n.clamp(0, 127) as u8);
                     s
-                };
+                }
+            };
+            // With the arpeggiator on, synth-only pads feed its pool instead of sounding.
+            if arp_on && cfg.is_some_and(|c| c.role == PadRole::Synth) {
+                if sounding {
+                    self.release_pad(i, &mut out);
+                }
+                if want {
+                    for &n in note_set(&preset.pads[i]).as_slice() {
+                        pool.insert(n);
+                    }
+                    arp_pads |= 1 << i;
+                }
+                continue;
+            }
+            if want && !sounding {
+                let pad = &preset.pads[i];
+                let vel = apply_curve(0.8, 0.0, pad.curve).clamp(0.01, 1.0);
+                let set = note_set(pad);
                 self.start_pad(i, set, vel, &mut out);
             } else if !want && sounding {
                 self.release_pad(i, &mut out);
+            }
+        }
+
+        // Arpeggiator: a NoteOff that did not fit last frame goes first, then Off before On.
+        self.arp_pads = arp_pads;
+        if let Some(n) = self.arp_off_pending {
+            if out.push(MidiEvent::NoteOff { ch: CH, note: n }) {
+                self.set_active(n, false);
+                self.arp_off_pending = None;
+            }
+        }
+        let bpm = self.host_bpm.unwrap_or(preset.arp.bpm);
+        let af = if arp_on {
+            self.arp.step(pool.as_slice(), &preset.arp, bpm, dt_s)
+        } else {
+            ArpFrame {
+                off: self.arp.clear(),
+                on: None,
+            }
+        };
+        if let Some(n) = af.off {
+            if self.arp_owned == Some(n) {
+                self.arp_owned = None;
+                // A pad that took the note over sends its NoteOff on release.
+                if !self.note_held_elsewhere(PAD_COUNT, n) {
+                    if out.push(MidiEvent::NoteOff { ch: CH, note: n }) {
+                        self.set_active(n, false);
+                    } else {
+                        self.arp_off_pending = Some(n);
+                    }
+                }
+            }
+        }
+        if let Some(n) = af.on {
+            if !self.is_active(n)
+                && self.arp_off_pending.is_none()
+                && out.has_room_beyond_reserve()
+                && out.push(MidiEvent::NoteOn {
+                    ch: CH,
+                    note: n,
+                    vel: ARP_VELOCITY,
+                })
+            {
+                self.set_active(n, true);
+                self.arp_owned = Some(n);
             }
         }
 
@@ -590,6 +698,8 @@ impl ControlRouter {
             panic_triggered,
             dropped: out.dropped,
             mod_values,
+            arp_on: af.on,
+            arp_off: af.off,
         }
     }
 }
@@ -1248,5 +1358,32 @@ mod tests {
         }
         r.reset_smoothing();
         assert_eq!(r.shaped_source(ModSource::L2), 0.0);
+    }
+
+    #[test]
+    fn arp_noteoff_is_delayed_by_a_full_buffer_never_lost() {
+        let mut p = Preset::default();
+        p.arp.enabled = true;
+        let mut r = ControlRouter::new();
+        let mut b = buf();
+        let mut s = snap();
+        s.set_button(ControlId::DpadUp, true);
+        let f = r.process(&s, &p, 0.001, &mut b);
+        let on: Vec<_> = b[..f.midi_count]
+            .iter()
+            .filter_map(|e| match e {
+                MidiEvent::NoteOn { note, .. } => Some(*note),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(on.len(), 1);
+        // Let go with no room at all: the NoteOff must wait.
+        let f = r.process(&snap(), &p, 0.001, &mut []);
+        assert_eq!(f.midi_count, 0);
+        let f = r.process(&snap(), &p, 0.001, &mut b);
+        assert!(b[..f.midi_count]
+            .iter()
+            .any(|e| matches!(e, MidiEvent::NoteOff { note, .. } if *note == on[0])));
+        assert_eq!(r.active_note_count(), 0);
     }
 }

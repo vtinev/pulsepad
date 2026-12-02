@@ -56,7 +56,6 @@ pub struct ViewShared {
     pub active_voices: u8,
     pub presets: Vec<Preset>,
     pub preset_index: usize,
-    pub quantize_latch: bool,
     pub status: String,
     pub pad_sample_names: Vec<(usize, String)>,
 }
@@ -74,7 +73,6 @@ impl Default for ViewShared {
             active_voices: 0,
             presets: factory_presets(),
             preset_index: 0,
-            quantize_latch: false,
             status: String::new(),
             pad_sample_names: Vec::new(),
         }

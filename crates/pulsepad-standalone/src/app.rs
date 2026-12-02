@@ -45,7 +45,6 @@ pub struct HostApp {
     preset: Preset,
     preset_dirty: bool,
     preset_dir: PathBuf,
-    quantize_latch: bool,
     loader: WavLoader,
     pad_paths: Vec<(usize, PathBuf)>,
     audio_devices: Vec<String>,
@@ -105,7 +104,6 @@ impl HostApp {
             preset,
             preset_dirty: false,
             preset_dir,
-            quantize_latch: false,
             loader: WavLoader::default(),
             pad_paths: Vec::new(),
             audio_devices: Vec::new(),
@@ -280,9 +278,7 @@ impl HostApp {
                 }
             }
             UiAction::UpdateParam(change) => {
-                if let pulsepad_ui::ParamChange::QuantizeLatch(b) = change {
-                    self.quantize_latch = b;
-                } else if apply_param(&mut self.preset, &change) {
+                if apply_param(&mut self.preset, &change) {
                     self.preset_dirty = true;
                 }
             }
@@ -437,7 +433,6 @@ impl HostApp {
         } else {
             base.to_string()
         };
-        v.quantize_latch = self.quantize_latch;
         v.audio_output_devices = self.audio_devices.clone();
         v.current_output_device = self.audio.info().map(|i| i.device.clone());
         v.buffer_size = self.audio.config().buffer_size;
@@ -629,7 +624,7 @@ mod tests {
         ]);
         let v = r.app.tick().clone();
         assert_eq!(v.preset.filter.cutoff_hz, 900.0);
-        assert!(v.quantize_latch);
+        assert!(v.preset.latch);
         assert_eq!(r.app.pending.len(), 0, "pending commands were delivered");
         render_blocks(&r, 2);
         r.app.handle_action(UiAction::SavePreset("My Lead".into()));
