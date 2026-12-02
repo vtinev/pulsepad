@@ -4,8 +4,7 @@ use crate::state::*;
 use crate::theme::*;
 use crate::widgets::*;
 use egui::{
-    epaint::StrokeKind, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke,
-    Ui, Vec2,
+    epaint::StrokeKind, Align2, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2,
 };
 use pulsepad_core::*;
 use std::collections::HashMap;
@@ -185,122 +184,135 @@ pub fn header(
     out: &mut Vec<UiAction>,
 ) {
     let _ = local;
-    ui.horizontal_wrapped(|ui| {
-        led(ui, st.snapshot.connected);
-        ui.label(RichText::new("PULSEPAD").color(AMBER).strong());
-        ui.separator();
-        // Preset browser
-        let n = st.preset_names.len();
-        if ui.small_button("<").clicked() && n > 0 {
-            out.push(UiAction::SelectPreset((st.preset_index + n - 1) % n));
-        }
-        ui.label(RichText::new(&st.preset.name).color(AMBER_BRIGHT));
-        if ui.small_button(">").clicked() && n > 0 {
-            out.push(UiAction::SelectPreset((st.preset_index + 1) % n));
-        }
-        if ui.small_button("Save").clicked() {
-            out.push(UiAction::SavePreset(st.preset.name.clone()));
-        }
-        if ui.small_button("Init").clicked() {
-            out.push(UiAction::SelectPreset(0));
-        }
-        ui.separator();
-        if let Some(s) = pick_dbg(ui, "scale", st.preset.scale, &SCALES) {
-            out.push(UiAction::UpdateParam(ParamChange::Scale(s)));
-        }
-        let pc = st.preset.root_note % 12;
-        let roots: Vec<(u8, String)> = (0..12u8)
-            .map(|i| {
-                (
-                    i,
-                    note_name(i + 12)[..note_name(i + 12).len() - 1].to_string(),
-                )
-            })
-            .collect();
-        let opts: Vec<(u8, &str)> = roots.iter().map(|(i, s)| (*i, s.as_str())).collect();
-        if let Some(new_pc) = pick(ui, "root", pc, &opts) {
-            let octave = st.preset.root_note / 12;
-            out.push(UiAction::UpdateParam(ParamChange::RootNote(
-                octave * 12 + new_pc,
-            )));
-        }
-        if chip(ui, "Q/ARP LATCH", st.quantize_latch).clicked() {
-            out.push(UiAction::UpdateParam(ParamChange::QuantizeLatch(
-                !st.quantize_latch,
-            )));
-        }
-        ui.label(
-            RichText::new(format!("MIDI OUT {}", st.midi_out_label))
-                .color(AMBER)
-                .size(10.0),
-        );
-        ui.separator();
-        // Controller selector + status + focus
-        let sel_text = st
-            .controllers
-            .iter()
-            .find(|c| Some(&c.id) == st.selected_controller.as_ref())
-            .map(|c| c.label.clone())
-            .unwrap_or_else(|| "Auto".into());
-        egui::ComboBox::from_id_salt("ctrl_sel")
-            .selected_text(sel_text)
-            .show_ui(ui, |ui| {
-                if ui
-                    .selectable_label(st.selected_controller.is_none(), "Auto")
-                    .clicked()
-                {
-                    out.push(UiAction::SelectController(None));
-                }
-                for c in &st.controllers {
+    // Two bounded rows inside a horizontal ScrollArea: header height stays ~2 rows at any width.
+    egui::ScrollArea::horizontal()
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    led(ui, st.snapshot.connected);
+                    ui.label(RichText::new("PULSEPAD").color(TEXT).strong());
+                    ui.separator();
+                    // Preset browser
+                    let n = st.preset_names.len();
+                    if ui.small_button("<").clicked() && n > 0 {
+                        out.push(UiAction::SelectPreset((st.preset_index + n - 1) % n));
+                    }
+                    ui.label(RichText::new(&st.preset.name).color(AMBER_BRIGHT));
+                    if ui.small_button(">").clicked() && n > 0 {
+                        out.push(UiAction::SelectPreset((st.preset_index + 1) % n));
+                    }
+                    if ui.small_button("Save").clicked() {
+                        out.push(UiAction::SavePreset(st.preset.name.clone()));
+                    }
+                    if ui.small_button("Init").clicked() {
+                        out.push(UiAction::SelectPreset(0));
+                    }
+                    ui.separator();
+                    if let Some(s) = pick_dbg(ui, "scale", st.preset.scale, &SCALES) {
+                        out.push(UiAction::UpdateParam(ParamChange::Scale(s)));
+                    }
+                    let pc = st.preset.root_note % 12;
+                    let roots: Vec<(u8, String)> = (0..12u8)
+                        .map(|i| {
+                            (
+                                i,
+                                note_name(i + 12)[..note_name(i + 12).len() - 1].to_string(),
+                            )
+                        })
+                        .collect();
+                    let opts: Vec<(u8, &str)> =
+                        roots.iter().map(|(i, s)| (*i, s.as_str())).collect();
+                    if let Some(new_pc) = pick(ui, "root", pc, &opts) {
+                        let octave = st.preset.root_note / 12;
+                        out.push(UiAction::UpdateParam(ParamChange::RootNote(
+                            octave * 12 + new_pc,
+                        )));
+                    }
+                    if chip(ui, "Q/ARP LATCH", st.quantize_latch).clicked() {
+                        out.push(UiAction::UpdateParam(ParamChange::QuantizeLatch(
+                            !st.quantize_latch,
+                        )));
+                    }
+                    ui.label(
+                        RichText::new(format!("MIDI OUT {}", st.midi_out_label))
+                            .color(TEXT)
+                            .size(10.0),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    // Controller selector + status + focus
+                    let sel_text = st
+                        .controllers
+                        .iter()
+                        .find(|c| Some(&c.id) == st.selected_controller.as_ref())
+                        .map(|c| c.label.clone())
+                        .unwrap_or_else(|| "Auto".into());
+                    egui::ComboBox::from_id_salt("ctrl_sel")
+                        .selected_text(sel_text)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_label(st.selected_controller.is_none(), "Auto")
+                                .clicked()
+                            {
+                                out.push(UiAction::SelectController(None));
+                            }
+                            for c in &st.controllers {
+                                if ui
+                                    .selectable_label(
+                                        Some(&c.id) == st.selected_controller.as_ref(),
+                                        &c.label,
+                                    )
+                                    .clicked()
+                                {
+                                    out.push(UiAction::SelectController(Some(c.id.clone())));
+                                }
+                            }
+                        });
+                    ui.label(
+                        RichText::new(status_badge(&st.snapshot, st.focus_claimed))
+                            .size(10.0)
+                            .color(TEXT),
+                    );
+                    if chip(ui, "FOCUS", st.focus_claimed).clicked() {
+                        out.push(UiAction::ClaimFocus);
+                    }
+                    ui.separator();
+                    // Peak meter
+                    for p in [st.visual.peak_l, st.visual.peak_r] {
+                        let db = peak_dbfs(p);
+                        let (rect, _) =
+                            ui.allocate_exact_size(Vec2::new(44.0, 6.0), Sense::hover());
+                        hbar(
+                            ui,
+                            rect,
+                            (db + 60.0) / 60.0,
+                            None,
+                            if db > -1.0 { AMBER_BRIGHT } else { AMBER },
+                        );
+                    }
+                    ui.label(
+                        RichText::new(format!(
+                            "{:>5.1} dBFS",
+                            peak_dbfs(st.visual.peak_l.max(st.visual.peak_r))
+                        ))
+                        .size(10.0),
+                    );
                     if ui
-                        .selectable_label(Some(&c.id) == st.selected_controller.as_ref(), &c.label)
+                        .add(
+                            egui::Button::new(RichText::new("PANIC").color(DANGER))
+                                .stroke(Stroke::new(1.0, DANGER)),
+                        )
                         .clicked()
                     {
-                        out.push(UiAction::SelectController(Some(c.id.clone())));
+                        out.push(UiAction::Panic);
                     }
-                }
+                    if standalone {
+                        audio_midi_popover(ui, st, out);
+                    }
+                });
             });
-        ui.label(
-            RichText::new(status_badge(&st.snapshot, st.focus_claimed))
-                .size(10.0)
-                .color(TEXT),
-        );
-        if chip(ui, "FOCUS", st.focus_claimed).clicked() {
-            out.push(UiAction::ClaimFocus);
-        }
-        ui.separator();
-        // Peak meter
-        for p in [st.visual.peak_l, st.visual.peak_r] {
-            let db = peak_dbfs(p);
-            let (rect, _) = ui.allocate_exact_size(Vec2::new(44.0, 6.0), Sense::hover());
-            hbar(
-                ui,
-                rect,
-                (db + 60.0) / 60.0,
-                None,
-                if db > -1.0 { AMBER_BRIGHT } else { AMBER },
-            );
-        }
-        ui.label(
-            RichText::new(format!(
-                "{:>5.1} dBFS",
-                peak_dbfs(st.visual.peak_l.max(st.visual.peak_r))
-            ))
-            .size(10.0),
-        );
-        if ui
-            .add(
-                egui::Button::new(RichText::new("PANIC").color(DANGER))
-                    .stroke(Stroke::new(1.0, DANGER)),
-            )
-            .clicked()
-        {
-            out.push(UiAction::Panic);
-        }
-        if standalone {
-            audio_midi_popover(ui, st, out);
-        }
-    });
+        });
 }
 
 fn audio_midi_popover(ui: &mut Ui, st: &UiViewState, out: &mut Vec<UiAction>) {
@@ -368,9 +380,7 @@ pub fn udev_banner(ui: &mut Ui, local: &mut UiLocal, hint: PermissionHint) {
         return;
     };
     ui.horizontal(|ui| {
-        ui.label(
-            RichText::new("! Controller access blocked (udev rule needed):").color(AMBER_BRIGHT),
-        );
+        ui.label(RichText::new("! Controller access blocked (udev rule needed):").color(WARN_TEXT));
         ui.label(RichText::new(udev_command).monospace().color(TEXT));
         if ui.small_button("Copy").clicked() {
             ui.ctx().copy_text(udev_command.to_string());
@@ -515,8 +525,10 @@ fn pad_bank(ui: &mut Ui, local: &mut UiLocal, st: &UiViewState, out: &mut Vec<Ui
                 let sel = local.selected_control == Some(ctl);
                 let sc = if hovering_file && over {
                     AMBER_BRIGHT
-                } else if vel > 0.0 || sel {
+                } else if vel > 0.0 {
                     AMBER
+                } else if sel {
+                    TEXT
                 } else {
                     BORDER
                 };
@@ -582,7 +594,7 @@ fn inspector(ui: &mut Ui, local: &mut UiLocal, st: &UiViewState, out: &mut Vec<U
         ui.label(RichText::new("Click a control on the blueprint").color(TEXT_DIM));
         return;
     };
-    ui.label(RichText::new(control_name(ctl)).color(AMBER_BRIGHT));
+    ui.label(RichText::new(control_name(ctl)).color(TEXT));
     let pad = pad_index(ctl);
     let curve = local
         .curves
@@ -771,205 +783,235 @@ fn mod_matrix(ui: &mut Ui, st: &UiViewState, out: &mut Vec<UiAction>) {
 
 // ---------------------------------------------------------------- bottom rack
 
-pub fn rack(ui: &mut Ui, st: &UiViewState, out: &mut Vec<UiAction>) {
+/// Returns `(visible inner rect, content size)` per bay scroll area.
+pub fn rack(ui: &mut Ui, st: &UiViewState, out: &mut Vec<UiAction>) -> Vec<(Rect, Vec2)> {
     let p = &st.preset;
-    ui.columns(4, |cols| {
-        let ui = &mut cols[0];
-        module_header(ui, "Bay 01 - Poly Synth");
-        const MORPH: [&str; 4] = ["Saw", "Pulse", "Sine", "2-Op FM"];
-        let m = p.synth.wave_morph.clamp(0.0, 3.0);
-        ui.horizontal(|ui| {
-            for (k, n) in MORPH.iter().enumerate() {
-                if chip(ui, n, m.round() as usize == k).clicked() {
-                    out.push(UiAction::UpdateParam(ParamChange::WaveMorph(k as f32)));
+    let mut reports = Vec::new();
+    let area = ui.available_rect_before_wrap();
+    let gap = 6.0;
+    let colw = ((area.width() - 3.0 * gap) / 4.0).floor();
+    let mut cols: Vec<Ui> = (0..4)
+        .map(|k| {
+            let x = area.left() + k as f32 * (colw + gap);
+            ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(Rect::from_min_size(
+                        Pos2::new(x, area.top()),
+                        Vec2::new(colw, area.height()),
+                    ))
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+            )
+        })
+        .collect();
+    ui.allocate_rect(area, Sense::hover());
+    {
+        reports.push(bay(&mut cols[0], 0, |ui| {
+            module_header(ui, "Bay 01 - Poly Synth");
+            const MORPH: [&str; 4] = ["Saw", "Pulse", "Sine", "2-Op FM"];
+            let m = p.synth.wave_morph.clamp(0.0, 3.0);
+            ui.horizontal_wrapped(|ui| {
+                for (k, n) in MORPH.iter().enumerate() {
+                    if chip(ui, n, m.round() as usize == k).clicked() {
+                        out.push(UiAction::UpdateParam(ParamChange::WaveMorph(k as f32)));
+                    }
                 }
-            }
-        });
-        param(
-            ui,
-            out,
-            "Detune",
-            p.synth.unison_detune_cents,
-            (0.0, 50.0),
-            "c",
-            1,
-            ParamChange::UnisonDetune,
-        );
-        param(
-            ui,
-            out,
-            "Attack",
-            p.synth.attack_s,
-            (0.001, 2.0),
-            "s",
-            3,
-            ParamChange::Attack,
-        );
-        param(
-            ui,
-            out,
-            "Release",
-            p.synth.release_s,
-            (0.01, 5.0),
-            "s",
-            2,
-            ParamChange::Release,
-        );
-        param(
-            ui,
-            out,
-            "Sub",
-            p.synth.sub_level,
-            (0.0, 1.0),
-            "",
-            2,
-            ParamChange::SubLevel,
-        );
+            });
+            param(
+                ui,
+                out,
+                "Detune",
+                p.synth.unison_detune_cents,
+                (0.0, 50.0),
+                "c",
+                1,
+                ParamChange::UnisonDetune,
+            );
+            param(
+                ui,
+                out,
+                "Attack",
+                p.synth.attack_s,
+                (0.001, 2.0),
+                "s",
+                3,
+                ParamChange::Attack,
+            );
+            param(
+                ui,
+                out,
+                "Release",
+                p.synth.release_s,
+                (0.01, 5.0),
+                "s",
+                2,
+                ParamChange::Release,
+            );
+            param(
+                ui,
+                out,
+                "Sub",
+                p.synth.sub_level,
+                (0.0, 1.0),
+                "",
+                2,
+                ParamChange::SubLevel,
+            );
+        }));
+        reports.push(bay(&mut cols[1], 1, |ui| {
+            module_header(ui, "Bay 02 - Filter + Drive");
+            ui.horizontal_wrapped(|ui| {
+                if chip(ui, "12 dB", !p.filter.slope_24db).clicked() {
+                    out.push(UiAction::UpdateParam(ParamChange::FilterSlope24(false)));
+                }
+                if chip(ui, "24 dB", p.filter.slope_24db).clicked() {
+                    out.push(UiAction::UpdateParam(ParamChange::FilterSlope24(true)));
+                }
+            });
+            param(
+                ui,
+                out,
+                "Cutoff",
+                p.filter.cutoff_hz,
+                (20.0, 20_000.0),
+                "Hz",
+                0,
+                ParamChange::FilterCutoff,
+            );
+            param(
+                ui,
+                out,
+                "Reson",
+                p.filter.resonance,
+                (0.0, 1.0),
+                "",
+                2,
+                ParamChange::FilterResonance,
+            );
+            param(
+                ui,
+                out,
+                "Drive",
+                p.filter.drive,
+                (0.0, 1.0),
+                "",
+                2,
+                ParamChange::FilterDrive,
+            );
+        }));
+        reports.push(bay(&mut cols[2], 2, |ui| {
+            module_header(ui, "Bay 03 - Sample Kit");
+            param(
+                ui,
+                out,
+                "Start",
+                p.sampler.start,
+                (0.0, 1.0),
+                "",
+                2,
+                ParamChange::SamplerStart,
+            );
+            param(
+                ui,
+                out,
+                "Pitch",
+                p.sampler.pitch_semitones,
+                (-12.0, 12.0),
+                "st",
+                1,
+                ParamChange::SamplerPitch,
+            );
+            param(
+                ui,
+                out,
+                "Decay",
+                p.synth.decay_s,
+                (0.0, 2.0),
+                "s",
+                2,
+                ParamChange::Decay,
+            );
+            param(
+                ui,
+                out,
+                "Sustain",
+                p.synth.sustain,
+                (0.0, 1.0),
+                "",
+                2,
+                ParamChange::Sustain,
+            );
+        }));
+        reports.push(bay(&mut cols[3], 3, |ui| {
+            module_header(ui, "Bay 04 - FX + Haptics");
+            param(
+                ui,
+                out,
+                "Crush bits",
+                p.fx.bitcrush_bits,
+                (1.0, 16.0),
+                "",
+                1,
+                ParamChange::BitcrushBits,
+            );
+            param(
+                ui,
+                out,
+                "Crush rate",
+                p.fx.bitcrush_rate,
+                (0.01, 1.0),
+                "",
+                2,
+                ParamChange::BitcrushRate,
+            );
+            param(
+                ui,
+                out,
+                "Delay time",
+                p.fx.delay_time_s,
+                (0.01, 2.0),
+                "s",
+                2,
+                ParamChange::DelayTime,
+            );
+            param(
+                ui,
+                out,
+                "Delay wet",
+                p.fx.delay_wet,
+                (0.0, 1.0),
+                "",
+                2,
+                ParamChange::DelayWet,
+            );
+            param(
+                ui,
+                out,
+                "Reverb wet",
+                p.fx.reverb_wet,
+                (0.0, 1.0),
+                "",
+                2,
+                ParamChange::ReverbWet,
+            );
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Haptic").size(9.5).color(TEXT_DIM));
+                if let Some(h) = pick(ui, "haptic", p.haptics, &HAPTICS) {
+                    out.push(UiAction::UpdateParam(ParamChange::Haptics(h)));
+                }
+            });
+        }));
+    }
+    reports
+}
 
-        let ui = &mut cols[1];
-        module_header(ui, "Bay 02 - Filter + Drive");
-        ui.horizontal(|ui| {
-            if chip(ui, "12 dB", !p.filter.slope_24db).clicked() {
-                out.push(UiAction::UpdateParam(ParamChange::FilterSlope24(false)));
-            }
-            if chip(ui, "24 dB", p.filter.slope_24db).clicked() {
-                out.push(UiAction::UpdateParam(ParamChange::FilterSlope24(true)));
-            }
-        });
-        param(
-            ui,
-            out,
-            "Cutoff",
-            p.filter.cutoff_hz,
-            (20.0, 20_000.0),
-            "Hz",
-            0,
-            ParamChange::FilterCutoff,
-        );
-        param(
-            ui,
-            out,
-            "Reson",
-            p.filter.resonance,
-            (0.0, 1.0),
-            "",
-            2,
-            ParamChange::FilterResonance,
-        );
-        param(
-            ui,
-            out,
-            "Drive",
-            p.filter.drive,
-            (0.0, 1.0),
-            "",
-            2,
-            ParamChange::FilterDrive,
-        );
-
-        let ui = &mut cols[2];
-        module_header(ui, "Bay 03 - Sample Kit");
-        param(
-            ui,
-            out,
-            "Start",
-            p.sampler.start,
-            (0.0, 1.0),
-            "",
-            2,
-            ParamChange::SamplerStart,
-        );
-        param(
-            ui,
-            out,
-            "Pitch",
-            p.sampler.pitch_semitones,
-            (-12.0, 12.0),
-            "st",
-            1,
-            ParamChange::SamplerPitch,
-        );
-        param(
-            ui,
-            out,
-            "Decay",
-            p.synth.decay_s,
-            (0.0, 2.0),
-            "s",
-            2,
-            ParamChange::Decay,
-        );
-        param(
-            ui,
-            out,
-            "Sustain",
-            p.synth.sustain,
-            (0.0, 1.0),
-            "",
-            2,
-            ParamChange::Sustain,
-        );
-
-        let ui = &mut cols[3];
-        module_header(ui, "Bay 04 - FX + Haptics");
-        param(
-            ui,
-            out,
-            "Crush bits",
-            p.fx.bitcrush_bits,
-            (1.0, 16.0),
-            "",
-            1,
-            ParamChange::BitcrushBits,
-        );
-        param(
-            ui,
-            out,
-            "Crush rate",
-            p.fx.bitcrush_rate,
-            (0.01, 1.0),
-            "",
-            2,
-            ParamChange::BitcrushRate,
-        );
-        param(
-            ui,
-            out,
-            "Delay time",
-            p.fx.delay_time_s,
-            (0.01, 2.0),
-            "s",
-            2,
-            ParamChange::DelayTime,
-        );
-        param(
-            ui,
-            out,
-            "Delay wet",
-            p.fx.delay_wet,
-            (0.0, 1.0),
-            "",
-            2,
-            ParamChange::DelayWet,
-        );
-        param(
-            ui,
-            out,
-            "Reverb wet",
-            p.fx.reverb_wet,
-            (0.0, 1.0),
-            "",
-            2,
-            ParamChange::ReverbWet,
-        );
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Haptic").size(9.5).color(TEXT_DIM));
-            if let Some(h) = pick(ui, "haptic", p.haptics, &HAPTICS) {
-                out.push(UiAction::UpdateParam(ParamChange::Haptics(h)));
-            }
-        });
-    });
-    let _ = Color32::TRANSPARENT;
+fn bay(ui: &mut Ui, id: usize, add: impl FnOnce(&mut Ui)) -> (Rect, Vec2) {
+    let w = ui.available_width();
+    let o = egui::ScrollArea::vertical()
+        .id_salt(("bay", id))
+        .max_width(w)
+        .auto_shrink([false, false])
+        .show(ui, add);
+    (o.inner_rect, o.content_size)
 }
 
 #[cfg(test)]

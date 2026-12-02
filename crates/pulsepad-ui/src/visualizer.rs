@@ -445,7 +445,7 @@ pub fn paint_visualizer(ui: &mut Ui, rect: Rect, viz: &Visualizer) -> bool {
         Align2::LEFT_CENTER,
         viz.mode.title(),
         FontId::monospace(10.0),
-        AMBER,
+        HEADER_TEXT,
     );
     p.text(
         header.right_center() - Vec2::new(8.0, 0.0),

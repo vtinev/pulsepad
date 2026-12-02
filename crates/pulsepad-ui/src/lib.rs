@@ -16,12 +16,44 @@ use panels::UiLocal;
 use theme::*;
 use visualizer::Visualizer;
 
+/// Height of the bottom hardware rack panel (bays scroll vertically if they ever overflow).
+pub const RACK_HEIGHT: f32 = 188.0;
+
+/// Panel rectangles from the last frame (layout diagnostics / tests).
+#[derive(Clone, Debug)]
+pub struct LayoutReport {
+    pub screen: Rect,
+    pub header: Rect,
+    pub rack: Rect,
+    pub left: Rect,
+    pub right: Rect,
+    pub center: Rect,
+    /// Per rack bay: `(visible scroll-area rect, content size)`.
+    pub rack_bays: Vec<(Rect, Vec2)>,
+}
+
+impl Default for LayoutReport {
+    fn default() -> Self {
+        let z = Rect::ZERO;
+        Self {
+            screen: z,
+            header: z,
+            rack: z,
+            left: z,
+            right: z,
+            center: z,
+            rack_bays: Vec::new(),
+        }
+    }
+}
+
 pub struct PulsePadUi {
     is_standalone: bool,
     fft_rx: rtrb::Consumer<f32>,
     viz: Visualizer,
     local: UiLocal,
     themed: bool,
+    report: LayoutReport,
 }
 
 impl PulsePadUi {
@@ -32,6 +64,7 @@ impl PulsePadUi {
             viz: Visualizer::new(48_000.0),
             local: UiLocal::default(),
             themed: false,
+            report: LayoutReport::default(),
         }
     }
 
@@ -41,6 +74,10 @@ impl PulsePadUi {
 
     pub fn selected_control(&self) -> Option<pulsepad_core::ControlId> {
         self.local.selected_control
+    }
+
+    pub fn layout_report(&self) -> &LayoutReport {
+        &self.report
     }
 
     pub fn viz_mode(&self) -> VizMode {
@@ -67,11 +104,17 @@ impl PulsePadUi {
         let full = ui.max_rect();
         ui.painter().rect_filled(full, 0.0, CANVAS);
 
-        Panel::top("header")
-            .frame(module_frame(false))
+        let mut rep = LayoutReport {
+            screen: full,
+            ..Default::default()
+        };
+        rep.header = Panel::top("header")
+            .frame(module_frame(false).inner_margin(egui::Margin::symmetric(8, 4)))
             .show_inside(ui, |ui| {
                 panels::header(ui, &mut self.local, state, self.is_standalone, actions);
-            });
+            })
+            .response
+            .rect;
         if panels::udev_banner_visible(state.permission_hint, self.local.udev_dismissed) {
             Panel::top("udev")
                 .frame(module_frame(true))
@@ -79,28 +122,32 @@ impl PulsePadUi {
                     panels::udev_banner(ui, &mut self.local, state.permission_hint);
                 });
         }
-        Panel::bottom("rack")
-            .exact_size(132.0)
+        let r = Panel::bottom("rack")
+            .exact_size(RACK_HEIGHT)
             .resizable(false)
-            .frame(module_frame(false))
-            .show_inside(ui, |ui| {
-                panels::rack(ui, state, actions);
-            });
-        Panel::left("left")
+            .frame(panel_frame())
+            .show_inside(ui, |ui| panels::rack(ui, state, actions));
+        rep.rack = r.response.rect;
+        rep.rack_bays = r.inner;
+        rep.left = Panel::left("left")
             .exact_size(LEFT_WING_W)
             .resizable(false)
-            .frame(module_frame(false))
+            .frame(panel_frame())
             .show_inside(ui, |ui| {
                 panels::left_wing(ui, &mut self.local, state, actions);
-            });
-        Panel::right("right")
+            })
+            .response
+            .rect;
+        rep.right = Panel::right("right")
             .exact_size(RIGHT_WING_W)
             .resizable(false)
-            .frame(module_frame(false))
+            .frame(panel_frame())
             .show_inside(ui, |ui| {
                 panels::right_wing(ui, &mut self.local, state, actions);
-            });
-        egui::CentralPanel::default()
+            })
+            .response
+            .rect;
+        let c = egui::CentralPanel::default()
             .frame(Frame::NONE)
             .show_inside(ui, |ui| {
                 let area = ui.max_rect();
@@ -123,7 +170,10 @@ impl PulsePadUi {
                 if visualizer::paint_visualizer(ui, vz, &self.viz) {
                     self.viz.mode = self.viz.mode.next();
                 }
+                area
             });
+        rep.center = c.inner;
+        self.report = rep;
     }
 }
 
@@ -160,6 +210,87 @@ mod tests {
         st.preset.mod_slots[0].enabled = true;
         st.preset = st.preset.clone().normalized();
         st
+    }
+
+    /// Runs several frames in ONE context so layout settles, then returns the layout report.
+    fn settle(size: Vec2, st: &UiViewState, standalone: bool) -> LayoutReport {
+        let ctx = Context::default();
+        let (_tx, rx) = rtrb::RingBuffer::<f32>::new(64);
+        let mut ui = PulsePadUi::new(standalone, rx);
+        let mut actions = Vec::new();
+        for _ in 0..4 {
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            #[allow(deprecated)]
+            let _ = ctx.run(raw, |c| ui.show(c, st, &mut actions));
+        }
+        ui.layout_report().clone()
+    }
+
+    /// Proves: header bounded, rack bays fit (nothing unreachable/clipped), stage has room,
+    /// and no panel extends outside the screen - at both supported window sizes.
+    #[test]
+    fn layout_fits_at_min_and_default_window() {
+        const HEADER_MAX: f32 = 64.0;
+        const CENTER_MIN: f32 = 200.0;
+        let mut with_banner = state(ControllerKind::DualSense);
+        with_banner.permission_hint = PermissionHint::UdevRequired {
+            udev_command: "sudo cp 70-pulsepad.rules /etc/udev/rules.d/",
+        };
+        for size in [MIN_WINDOW, DEFAULT_WINDOW] {
+            for st in [state(ControllerKind::DualSense), with_banner.clone()] {
+                let r = settle(size, &st, true);
+                let screen = Rect::from_min_size(egui::Pos2::ZERO, size);
+                eprintln!(
+                    "DBG {size:?} hdr {:?} rack {:?} L {:?} R {:?} C {:?} {:?}",
+                    r.header, r.rack, r.left, r.right, r.center, r.rack_bays
+                );
+                assert!(
+                    r.header.height() <= HEADER_MAX,
+                    "{size:?} header {} > {HEADER_MAX}",
+                    r.header.height()
+                );
+                assert!(
+                    r.header.height() > 20.0,
+                    "header must exist: {:?}",
+                    r.header
+                );
+                assert!(
+                    r.center.height() >= CENTER_MIN,
+                    "{size:?} centre stage only {}",
+                    r.center.height()
+                );
+                assert_eq!(r.rack_bays.len(), 4);
+                for (i, (inner, content)) in r.rack_bays.iter().enumerate() {
+                    assert!(
+                        content.y <= inner.height() + 0.5,
+                        "{size:?} bay {i} content {} > visible {}",
+                        content.y,
+                        inner.height()
+                    );
+                    assert!(
+                        inner.height() > 40.0 && r.rack.contains_rect(*inner),
+                        "bay {i} {inner:?} outside rack {:?}",
+                        r.rack
+                    );
+                }
+                for (name, rect) in [
+                    ("header", r.header),
+                    ("rack", r.rack),
+                    ("left", r.left),
+                    ("right", r.right),
+                    ("center", r.center),
+                ] {
+                    assert!(
+                        screen.expand(0.5).contains_rect(rect),
+                        "{size:?} {name} {rect:?} outside screen"
+                    );
+                }
+                assert!(r.left.width() > 0.0 && r.right.width() > 0.0);
+            }
+        }
     }
 
     #[test]
@@ -210,7 +341,7 @@ mod tests {
         let st = state(ControllerKind::DualSense);
         let screen = Rect::from_min_size(egui::Pos2::ZERO, DEFAULT_WINDOW);
         let mut found = false;
-        'o: for yy in [20.0f32] {
+        'o: for yy in [38.0f32] {
             for xx in (300..1100).step_by(8) {
                 let pos = egui::pos2(xx as f32, yy);
                 let mut u = PulsePadUi::new(false, rtrb::RingBuffer::<f32>::new(8).1);

@@ -527,7 +527,7 @@ pub fn paint_blueprint(
         let stroke = if active {
             Stroke::new(1.5, AMBER_BRIGHT)
         } else if sel {
-            Stroke::new(1.5, AMBER)
+            Stroke::new(1.5, TEXT)
         } else {
             outline
         };
@@ -631,7 +631,7 @@ pub fn paint_blueprint(
                 if *id == ControlId::Touch1X {
                     // touchpad: draw live finger crosshairs below
                     if sel {
-                        poly_line(ui, r, pts, Stroke::new(1.5, AMBER), true);
+                        poly_line(ui, r, pts, Stroke::new(1.5, TEXT), true);
                     }
                 } else {
                     let v: Vec<Pos2> = pts.iter().map(|&p| to_px(r, p)).collect();

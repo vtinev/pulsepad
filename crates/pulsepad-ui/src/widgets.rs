@@ -12,7 +12,11 @@ pub fn caption(ui: &mut Ui, text: &str) {
 /// Module header: dim caption plus bay/section number.
 pub fn module_header(ui: &mut Ui, title: &str) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new(title.to_uppercase()).size(10.0).color(AMBER));
+        ui.label(
+            RichText::new(title.to_uppercase())
+                .size(10.0)
+                .color(HEADER_TEXT),
+        );
     });
     let r = ui.available_rect_before_wrap();
     ui.painter()
@@ -51,7 +55,10 @@ pub fn param_slider(
     decimals: usize,
 ) -> Option<f32> {
     let (lo, hi) = range;
-    let desired = Vec2::new(ui.available_width().clamp(60.0, 400.0), 16.0);
+    let desired = Vec2::new(
+        (ui.available_width() - 1.0).floor().clamp(60.0, 400.0),
+        16.0,
+    );
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click_and_drag());
     let span = (hi - lo).max(f32::EPSILON);
     let t = ((value - lo) / span).clamp(0.0, 1.0);
@@ -59,11 +66,20 @@ pub fn param_slider(
     p.rect_filled(rect, CornerRadius::same(2), MODULE_A);
     let mut fill = rect;
     fill.set_width(rect.width() * t);
-    p.rect_filled(fill, CornerRadius::same(2), amber_alpha(0.22));
+    let dragging = resp.dragged();
+    p.rect_filled(
+        fill,
+        CornerRadius::same(2),
+        if dragging {
+            amber_alpha(0.22)
+        } else {
+            SLIDER_FILL
+        },
+    );
     p.rect_stroke(rect, CornerRadius::same(2), hairline(), StrokeKind::Inside);
     p.line_segment(
         [fill.right_top(), fill.right_bottom()],
-        Stroke::new(1.0, AMBER),
+        Stroke::new(1.0, if dragging { AMBER } else { TEXT_DIM }),
     );
     p.text(
         rect.left_center() + Vec2::new(4.0, 0.0),
@@ -106,7 +122,7 @@ pub fn hbar(ui: &mut Ui, rect: Rect, level: f32, hatch_from: Option<f32>, color:
                     egui::pos2(x, rect.bottom()),
                     egui::pos2((x + 5.0).min(rect.right()), rect.top()),
                 ],
-                Stroke::new(1.0, amber_alpha(0.25)),
+                Stroke::new(1.0, GRAPHITE),
             );
             x += 5.0;
         }

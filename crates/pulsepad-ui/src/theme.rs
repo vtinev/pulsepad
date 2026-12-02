@@ -29,6 +29,12 @@ pub const TEXT: Color32 = Color32::from_rgb(0xa4, 0xa9, 0xb6);
 pub const TEXT_DIM: Color32 = Color32::from_rgb(0x5d, 0x62, 0x6f);
 /// Inactive graphite used for idle outlines.
 pub const GRAPHITE: Color32 = Color32::from_rgb(0x3a, 0x3f, 0x4b);
+/// Neutral label colour for module headers / brand / static readouts (never amber).
+pub const HEADER_TEXT: Color32 = TEXT_DIM;
+/// Idle slider fill (graphite); amber only while a value is being dragged.
+pub const SLIDER_FILL: Color32 = Color32::from_rgb(0x1c, 0x1f, 0x27);
+/// Neutral (non-amber) warning style for the udev banner.
+pub const WARN_TEXT: Color32 = Color32::from_rgb(0xd6, 0xd9, 0xe2);
 pub const DANGER: Color32 = Color32::from_rgb(0xc2, 0x4d, 0x44);
 
 /// `rgba(255,255,255,0.075)` dot colour.
@@ -56,6 +62,12 @@ pub fn module_frame(raised: bool) -> Frame {
         .stroke(hairline())
         .corner_radius(CornerRadius::same(2))
         .inner_margin(Margin::same(8))
+}
+
+/// Stroke-less module frame for edge-docked panels (a stroke would push the right/bottom
+/// panels past the window edge; panels draw their own separator line instead).
+pub fn panel_frame() -> Frame {
+    module_frame(false).stroke(Stroke::NONE)
 }
 
 pub fn apply(ctx: &Context) {
@@ -95,7 +107,7 @@ pub fn apply(ctx: &Context) {
         v.widgets.inactive.weak_bg_fill = MODULE_B;
         v.widgets.hovered.bg_fill = Color32::from_rgb(0x15, 0x18, 0x20);
         v.widgets.hovered.weak_bg_fill = Color32::from_rgb(0x15, 0x18, 0x20);
-        v.widgets.hovered.bg_stroke = Stroke::new(1.0, AMBER);
+        v.widgets.hovered.bg_stroke = Stroke::new(1.0, TEXT_DIM);
         v.widgets.active.bg_fill = amber_fill();
         v.widgets.active.weak_bg_fill = amber_fill();
         v.widgets.active.bg_stroke = Stroke::new(1.0, AMBER_BRIGHT);
@@ -150,6 +162,27 @@ mod tests {
         assert_eq!(BORDER, Color32::from_rgb(0x1b, 0x1e, 0x26));
         assert_eq!(DEFAULT_WINDOW, Vec2::new(1120.0, 700.0));
         assert_eq!(MIN_WINDOW, Vec2::new(960.0, 600.0));
+    }
+
+    #[test]
+    fn amber_is_reserved_for_live_state() {
+        for neutral in [
+            HEADER_TEXT,
+            SLIDER_FILL,
+            WARN_TEXT,
+            TEXT,
+            TEXT_DIM,
+            GRAPHITE,
+        ] {
+            assert_ne!(neutral, AMBER);
+            assert_ne!(neutral, AMBER_BRIGHT);
+        }
+        let ctx = Context::default();
+        apply(&ctx);
+        let v = ctx.global_style().visuals.clone();
+        assert_ne!(v.widgets.hovered.bg_stroke.color, AMBER);
+        assert_ne!(v.widgets.hovered.bg_stroke.color, AMBER_BRIGHT);
+        assert_ne!(v.widgets.inactive.bg_stroke.color, AMBER);
     }
 
     #[test]
