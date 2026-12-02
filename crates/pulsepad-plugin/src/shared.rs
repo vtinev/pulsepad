@@ -36,6 +36,11 @@ pub enum Msg {
     ClaimFocus,
     RecenterImu,
     SavePreset(String),
+    /// Mouse audition of a pad (see `EngineCommand::Audition`).
+    Audition {
+        pad: usize,
+        down: bool,
+    },
     Stop,
 }
 

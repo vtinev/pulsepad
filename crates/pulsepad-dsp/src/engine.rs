@@ -12,7 +12,7 @@
 //! **blocked until released** (they do not retrigger under the new preset), like a panic.
 use crate::fx::MasterFx;
 use crate::presets::factory_presets;
-use crate::router::{ControlRouter, MidiEvent};
+use crate::router::{ControlRouter, MidiEvent, PAD_BUTTONS};
 use crate::sampler::{generate_factory_kit, SampleBank, SampleBuffer};
 use crate::scale::{apply_curve, SmallNoteSet};
 use crate::synth::PolySynth;
@@ -28,6 +28,8 @@ const RECLAIM_CAP: usize = 64;
 const DECLICK_S: f32 = 0.004;
 const SUB_LP_HZ: f32 = 120.0;
 const DB_FLOOR: f32 = -120.0;
+/// Shortest audible mouse audition.
+const AUDITION_MIN_S: f32 = 0.05;
 
 /// Work handed to the audio thread (build everything off-thread first).
 pub enum EngineCommand {
@@ -43,6 +45,12 @@ pub enum EngineCommand {
     /// AllNotesOff), ramp voices out, flush delay/reverb tails, drone stays off until the next
     /// `LoadPreset`. Allocation-free.
     Panic,
+    /// Mouse audition of pad `pad`: `down` holds it like its controller button, `!down`
+    /// releases it (a press shorter than ~50 ms still sounds). Out-of-range pads are ignored.
+    Audition {
+        pad: usize,
+        down: bool,
+    },
 }
 
 /// Objects returned from the audio thread to be dropped elsewhere.
@@ -111,6 +119,12 @@ pub struct AudioEngine {
     hit_env: f32,
     rms_env: f32,
     breath_phase: f32,
+    /// Pads held by mouse audition (bit per pad).
+    audition: u8,
+    /// Auditioned pads whose release waits for `audition_hold` to run out.
+    audition_up: u8,
+    /// Samples left before an auditioned pad may be released.
+    audition_hold: [u32; PAD_COUNT],
 }
 
 impl AudioEngine {
@@ -158,6 +172,9 @@ impl AudioEngine {
             hit_env: 0.0,
             rms_env: 0.0,
             breath_phase: 0.0,
+            audition: 0,
+            audition_up: 0,
+            audition_hold: [0; PAD_COUNT],
         };
         e.pending_n = 0;
         e
@@ -204,6 +221,7 @@ impl AudioEngine {
 
     /// Audio-side panic shared by the controller chord and `EngineCommand::Panic`.
     fn silence_everything(&mut self) {
+        self.clear_audition();
         self.synth.panic();
         self.sampler.silence();
         self.silence_voices_state();
@@ -212,6 +230,7 @@ impl AudioEngine {
     }
 
     fn after_preset_change(&mut self) {
+        self.clear_audition();
         self.queue_release_all();
         self.router.block_held_pads(self.last_buttons);
         self.synth.panic();
@@ -225,6 +244,43 @@ impl AudioEngine {
         } else {
             0
         };
+    }
+
+    fn clear_audition(&mut self) {
+        self.audition = 0;
+        self.audition_up = 0;
+        self.audition_hold = [0; PAD_COUNT];
+    }
+
+    /// The controller snapshot the router sees: `snap` plus the pads held by mouse audition
+    /// (a disconnected controller counts as all-released). Advances audition hold timers by
+    /// `frames`. Allocation-free.
+    pub fn effective_snapshot(
+        &mut self,
+        snap: &ControllerSnapshot,
+        frames: usize,
+    ) -> ControllerSnapshot {
+        let mut eff = *snap;
+        if self.audition != 0 {
+            if !eff.connected {
+                eff = ControllerSnapshot::default();
+            }
+            eff.connected = true;
+            for (i, b) in PAD_BUTTONS.iter().enumerate() {
+                if self.audition & (1 << i) != 0 {
+                    eff.set_button(*b, true);
+                }
+            }
+        }
+        for i in 0..PAD_COUNT {
+            let h = &mut self.audition_hold[i];
+            *h = h.saturating_sub(frames as u32);
+            if *h == 0 && self.audition_up & (1 << i) != 0 {
+                self.audition &= !(1 << i);
+                self.audition_up &= !(1 << i);
+            }
+        }
+        eff
     }
 
     /// Forget every held synth note (voices are ramped out by `synth.panic()`).
@@ -277,6 +333,17 @@ impl AudioEngine {
                     let old = std::mem::replace(&mut self.preset, new);
                     Self::reclaim(&mut self.reclaim_tx, old, Reclaimed::Preset);
                 }
+                Ok(EngineCommand::Audition { pad, down }) if pad < PAD_COUNT => {
+                    let bit = 1u8 << pad;
+                    if down {
+                        self.audition |= bit;
+                        self.audition_up &= !bit;
+                        self.audition_hold[pad] = (AUDITION_MIN_S * self.sr) as u32;
+                    } else if self.audition & bit != 0 {
+                        self.audition_up |= bit;
+                    }
+                }
+                Ok(EngineCommand::Audition { .. }) => {}
                 Ok(EngineCommand::Panic) => {
                     self.queue_release_all();
                     self.router.block_held_pads(self.last_buttons);
@@ -321,6 +388,8 @@ impl AudioEngine {
         } else {
             &mut out_midi[mc..]
         };
+        let eff = self.effective_snapshot(snap, n);
+        let snap = &eff;
         let frame = self.router.process(snap, &self.preset, dt, room);
         mc += frame.midi_count;
         self.last_buttons = if snap.connected { snap.buttons } else { 0 };
@@ -1174,5 +1243,115 @@ mod tests {
         assert!(bal.values().all(|&c| c == 0 || c == 1));
         // No fake pad start: pad mask has exactly pad 4 once playing.
         assert_eq!(*masks.last().unwrap(), 1 << 4);
+    }
+
+    impl AudioEngine {
+        fn command_producer_for_test(&mut self) -> &mut rtrb::Producer<EngineCommand> {
+            self.cmd_tx.as_mut().expect("tests keep the producer")
+        }
+    }
+
+    fn audition(e: &mut AudioEngine, pad: usize, down: bool) {
+        e.command_producer_for_test()
+            .push(EngineCommand::Audition { pad, down })
+            .ok()
+            .unwrap();
+    }
+
+    fn notes(ev: &[MidiEvent]) -> (usize, usize) {
+        let on = ev
+            .iter()
+            .filter(|x| matches!(x, MidiEvent::NoteOn { .. }))
+            .count();
+        let off = ev
+            .iter()
+            .filter(|x| matches!(x, MidiEvent::NoteOff { .. }))
+            .count();
+        (on, off)
+    }
+
+    #[test]
+    fn audition_plays_without_a_controller() {
+        let (mut e, _rx) = engine(); // preset 01: pad 4 is a synth pad
+        let mut o = Out::new();
+        let off = ControllerSnapshot::default();
+        audition(&mut e, 4, true);
+        let (mut on, mut pk) = (0, 0.0f32);
+        for _ in 0..10 {
+            let (_, ev) = block(&mut e, &off, &mut o);
+            on += notes(&ev).0;
+            pk = pk.max(peak(&o));
+        }
+        assert_eq!(on, 1);
+        assert!(pk > 0.01, "peak {pk}");
+        audition(&mut e, 4, false);
+        let mut offs = 0;
+        for _ in 0..20 {
+            let (_, ev) = block(&mut e, &off, &mut o);
+            offs += notes(&ev).1;
+        }
+        assert_eq!(offs, 1);
+    }
+
+    #[test]
+    fn audition_down_and_up_in_one_block_still_sounds() {
+        let (mut e, _rx) = engine();
+        let mut o = Out::new();
+        audition(&mut e, 4, true);
+        audition(&mut e, 4, false);
+        let (mut on, mut off) = (0, 0);
+        // 100 ms = 19 blocks of 256 at 48 kHz
+        for _ in 0..19 {
+            let (_, ev) = block(&mut e, &snap(), &mut o);
+            let (a, b) = notes(&ev);
+            on += a;
+            off += b;
+        }
+        assert_eq!((on, off), (1, 1));
+    }
+
+    #[test]
+    fn audition_ends_on_panic_and_preset_change() {
+        for kind in 0..3 {
+            let (mut e, _rx) = engine();
+            let mut o = Out::new();
+            audition(&mut e, 4, true);
+            for _ in 0..4 {
+                block(&mut e, &snap(), &mut o);
+            }
+            match kind {
+                0 => e
+                    .command_producer_for_test()
+                    .push(EngineCommand::Panic)
+                    .ok()
+                    .unwrap(),
+                1 => {
+                    let mut chord = snap();
+                    chord.set_button(ControlId::Options, true);
+                    chord.set_button(ControlId::Create, true);
+                    block(&mut e, &chord, &mut o);
+                }
+                _ => {
+                    e.load_preset(factory_presets()[0].clone());
+                }
+            }
+            let mut last = 1;
+            for _ in 0..40 {
+                last = block(&mut e, &snap(), &mut o).0.pad_mask;
+            }
+            assert_eq!(last, 0, "case {kind}");
+        }
+    }
+
+    #[test]
+    fn audition_ignores_bad_pad() {
+        let (mut e, _rx) = engine();
+        let mut o = Out::new();
+        audition(&mut e, 99, true);
+        for _ in 0..10 {
+            let (t, ev) = block(&mut e, &snap(), &mut o);
+            assert_eq!(notes(&ev).0, 0);
+            assert_eq!(t.pad_mask, 0);
+        }
     }
 }

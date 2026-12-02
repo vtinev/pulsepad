@@ -98,7 +98,8 @@ pub fn mod_target_index(t: ModTarget) -> Option<usize> {
 }
 
 const CH: u8 = 0;
-const PAD_BUTTONS: [ControlId; PAD_COUNT] = [
+/// Controller button of each pad, in pad order.
+pub const PAD_BUTTONS: [ControlId; PAD_COUNT] = [
     ControlId::Cross,
     ControlId::Circle,
     ControlId::Square,

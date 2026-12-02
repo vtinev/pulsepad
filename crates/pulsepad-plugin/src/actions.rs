@@ -43,8 +43,10 @@ pub fn handle_action(shared: &Shared, w: &mut impl ParamWriter, action: UiAction
         UiAction::ClaimFocus => {
             let _ = shared.tx.send(Msg::ClaimFocus);
         }
-        // No audio-settings popover in a plugin (the host owns audio/MIDI routing), and the
-        // engine has no external note-injection API for auditioning.
-        UiAction::OpenAudioSettings(_) | UiAction::AuditionPad(_) => {}
+        UiAction::AuditionPad { pad, down } => {
+            let _ = shared.tx.send(Msg::Audition { pad, down });
+        }
+        // No audio-settings popover in a plugin (the host owns audio/MIDI routing).
+        UiAction::OpenAudioSettings(_) => {}
     }
 }

@@ -481,6 +481,40 @@ mod tests {
     }
 
     #[test]
+    fn pad_audition_action_plays_a_note() {
+        let mut r = rig(ControllerSnapshot::default());
+        r.run(1);
+        handle_action(
+            &r.shared,
+            &mut DirectWriter,
+            UiAction::AuditionPad { pad: 4, down: true },
+        );
+        // The worker hands commands to the engine after each run: collect over two.
+        let mut events = r.run(1).1;
+        events.extend(r.run(4).1);
+        assert!(
+            events.iter().any(|e| matches!(e, NoteEvent::NoteOn { .. })),
+            "audition down must play a note"
+        );
+        handle_action(
+            &r.shared,
+            &mut DirectWriter,
+            UiAction::AuditionPad {
+                pad: 4,
+                down: false,
+            },
+        );
+        let mut events = r.run(1).1;
+        events.extend(r.run(20).1);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, NoteEvent::NoteOff { .. })),
+            "audition up must end the note"
+        );
+    }
+
+    #[test]
     fn knob_moves_use_update_params_never_load_preset() {
         let mut r = rig(ControllerSnapshot::default());
         r.run(1);

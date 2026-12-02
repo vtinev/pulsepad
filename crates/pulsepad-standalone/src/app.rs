@@ -292,8 +292,9 @@ impl HostApp {
             }
             UiAction::ClaimFocus => self.claim_focus(),
             UiAction::OpenAudioSettings(change) => self.audio_settings(change),
-            // The engine has no external note-injection API; auditioning is not wired.
-            UiAction::AuditionPad(_) => {}
+            UiAction::AuditionPad { pad, down } => {
+                self.queue(EngineCommand::Audition { pad, down })
+            }
         }
     }
 
@@ -924,6 +925,28 @@ mod tests {
             .pending
             .iter()
             .any(|c| matches!(c, EngineCommand::LoadPreset(_))));
+        let _ = std::fs::remove_dir_all(&r.dir);
+    }
+
+    #[test]
+    fn pad_audition_action_queues_engine_audition() {
+        let mut r = rig("auditionq", ControllerSnapshot::default());
+        r.app
+            .handle_action(UiAction::AuditionPad { pad: 2, down: true });
+        r.app.handle_action(UiAction::AuditionPad {
+            pad: 2,
+            down: false,
+        });
+        let got: Vec<_> = r
+            .app
+            .pending
+            .iter()
+            .filter_map(|c| match c {
+                EngineCommand::Audition { pad, down } => Some((*pad, *down)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(got, vec![(2, true), (2, false)]);
         let _ = std::fs::remove_dir_all(&r.dir);
     }
 

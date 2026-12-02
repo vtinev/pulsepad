@@ -339,6 +339,60 @@ mod tests {
         assert!(ui.viz.analyzer.bands_db().iter().any(|&d| d > -60.0));
     }
 
+    /// Pressing a pad sends one audition down, releasing it sends one up, for the same pad.
+    #[test]
+    fn pad_press_and_release_audition_exactly_once() {
+        let st = state(ControllerKind::DualSense);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, DEFAULT_WINDOW);
+        let mut found = false;
+        'o: for yy in (250..680).step_by(10) {
+            for xx in (10..220).step_by(20) {
+                let pos = egui::pos2(xx as f32, yy as f32);
+                let mut u = PulsePadUi::new(false, rtrb::RingBuffer::<f32>::new(8).1);
+                let ctx = Context::default();
+                let mut a = Vec::new();
+                let mk = |events: Vec<Event>| RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                };
+                let btn = |pressed| Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                };
+                for ev in [
+                    vec![Event::PointerMoved(pos)],
+                    vec![btn(true)],
+                    vec![],
+                    vec![btn(false)],
+                    vec![],
+                ] {
+                    #[allow(deprecated)]
+                    let _ = ctx.run(mk(ev), |c| u.show(c, &st, &mut a));
+                }
+                let aud: Vec<_> = a
+                    .iter()
+                    .filter(|x| matches!(x, UiAction::AuditionPad { .. }))
+                    .cloned()
+                    .collect();
+                if let Some(UiAction::AuditionPad { pad, .. }) = aud.first().cloned() {
+                    assert_eq!(
+                        aud,
+                        vec![
+                            UiAction::AuditionPad { pad, down: true },
+                            UiAction::AuditionPad { pad, down: false }
+                        ]
+                    );
+                    found = true;
+                    break 'o;
+                }
+            }
+        }
+        assert!(found, "no pad found in the left wing");
+    }
+
     #[test]
     fn panic_button_click_emits_panic_action() {
         // Find the PANIC button by scanning the header band for a click that yields Panic.

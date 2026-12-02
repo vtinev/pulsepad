@@ -134,6 +134,9 @@ pub enum UiAction {
     SelectController(Option<String>),
     ClaimFocus,
     OpenAudioSettings(AudioSettingsChange),
-    /// Mouse-click audition of a pad (UI-initiated note-on/off is the host's job).
-    AuditionPad(usize),
+    /// Mouse audition of a pad: `down` when the pointer presses it, `!down` on release.
+    AuditionPad {
+        pad: usize,
+        down: bool,
+    },
 }

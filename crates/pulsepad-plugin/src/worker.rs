@@ -214,6 +214,7 @@ impl Worker {
             }
             Msg::RecenterImu => self.client.recenter_imu(),
             Msg::SavePreset(name) => self.save_preset(name),
+            Msg::Audition { pad, down } => self.queue(EngineCommand::Audition { pad, down }),
             Msg::Stop => {}
         }
     }

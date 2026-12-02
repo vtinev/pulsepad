@@ -20,20 +20,23 @@ pub struct UiLocal {
     pub curves: HashMap<ControlId, CurveKind>,
     pub deadzone: HashMap<ControlId, f32>,
     pub smoothing_ms: HashMap<ControlId, f32>,
+    /// Pad currently held down by the mouse.
+    pub audition: Option<usize>,
 }
 
-/// Pad `i` mirrors this physical control (`✕ ○ △ □` then D-pad `▲ ▼ ◀ ▶`).
+/// Pad `i` mirrors this physical control (`✕ ○ □ △` then D-pad `▲ ▼ ◀ ▶`); same order as the
+/// engine's pad indices.
 pub const PAD_CONTROLS: [ControlId; PAD_COUNT] = [
     ControlId::Cross,
     ControlId::Circle,
-    ControlId::Triangle,
     ControlId::Square,
+    ControlId::Triangle,
     ControlId::DpadUp,
     ControlId::DpadDown,
     ControlId::DpadLeft,
     ControlId::DpadRight,
 ];
-const PAD_NAMES: [&str; PAD_COUNT] = ["X", "O", "TRI", "SQR", "UP", "DN", "LT", "RT"];
+const PAD_NAMES: [&str; PAD_COUNT] = ["X", "O", "SQR", "TRI", "UP", "DN", "LT", "RT"];
 
 /// Indices of mod slots to show: any slot that is enabled or has a source/target assigned.
 pub fn mod_visible_slots(slots: &[ModSlot]) -> Vec<usize> {
@@ -538,6 +541,11 @@ fn pad_bank(ui: &mut Ui, local: &mut UiLocal, st: &UiViewState, out: &mut Vec<Ui
     let dropped: Vec<_> = ctx.input(|i| i.raw.dropped_files.clone());
     let hovering_file = ctx.input(|i| !i.raw.hovered_files.is_empty());
     let pointer = ctx.input(|i| i.pointer.latest_pos());
+    if !ctx.input(|i| i.focused) {
+        if let Some(pad) = local.audition.take() {
+            out.push(UiAction::AuditionPad { pad, down: false });
+        }
+    }
     let w = (ui.available_width() - 6.0) / 2.0;
     egui::Grid::new("pads").spacing([6.0, 6.0]).show(ui, |ui| {
         for row in 0..4 {
@@ -592,9 +600,22 @@ fn pad_bank(ui: &mut Ui, local: &mut UiLocal, st: &UiViewState, out: &mut Vec<Ui
                     FontId::monospace(10.5),
                     if vel > 0.0 { AMBER_BRIGHT } else { TEXT },
                 );
-                if resp.clicked() {
+                let held = resp.is_pointer_button_down_on();
+                if held && local.audition != Some(i) {
+                    if let Some(prev) = local.audition.replace(i) {
+                        out.push(UiAction::AuditionPad {
+                            pad: prev,
+                            down: false,
+                        });
+                    }
                     local.selected_control = Some(ctl);
-                    out.push(UiAction::AuditionPad(i));
+                    out.push(UiAction::AuditionPad { pad: i, down: true });
+                } else if !held && local.audition == Some(i) {
+                    local.audition = None;
+                    out.push(UiAction::AuditionPad {
+                        pad: i,
+                        down: false,
+                    });
                 }
                 if over {
                     for f in &dropped {
