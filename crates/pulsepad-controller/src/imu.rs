@@ -29,7 +29,11 @@ impl ImuFusion {
     pub fn update(&mut self, gyro_rad_s: [f32; 3], accel_g: [f32; 3], dt_s: f32) -> ImuState {
         let g = gyro_rad_s.map(finite);
         let a = accel_g.map(finite);
-        let dt = if dt_s.is_finite() { dt_s.clamp(0.0, 0.1) } else { 0.0 };
+        let dt = if dt_s.is_finite() {
+            dt_s.clamp(0.0, 0.1)
+        } else {
+            0.0
+        };
 
         let acc_roll = a[0].atan2(a[2]);
         let acc_pitch = a[1].atan2((a[0] * a[0] + a[2] * a[2]).sqrt());

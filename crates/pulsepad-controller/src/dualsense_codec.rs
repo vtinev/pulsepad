@@ -100,7 +100,10 @@ fn decode(p: &[u8]) -> RawDualSenseInput {
 
 pub fn parse_usb_report_01(bytes: &[u8]) -> Result<RawDualSenseInput, HidParseError> {
     if bytes.len() < USB_LEN {
-        return Err(HidParseError::TooShort { expected: USB_LEN, actual: bytes.len() });
+        return Err(HidParseError::TooShort {
+            expected: USB_LEN,
+            actual: bytes.len(),
+        });
     }
     if bytes[0] != 0x01 {
         return Err(HidParseError::UnexpectedReportId(bytes[0]));
@@ -110,7 +113,10 @@ pub fn parse_usb_report_01(bytes: &[u8]) -> Result<RawDualSenseInput, HidParseEr
 
 pub fn parse_bt_report_31(bytes: &[u8]) -> Result<RawDualSenseInput, HidParseError> {
     if bytes.len() < BT_LEN {
-        return Err(HidParseError::TooShort { expected: BT_LEN, actual: bytes.len() });
+        return Err(HidParseError::TooShort {
+            expected: BT_LEN,
+            actual: bytes.len(),
+        });
     }
     if bytes[0] != 0x31 {
         return Err(HidParseError::UnexpectedReportId(bytes[0]));
@@ -147,7 +153,11 @@ pub fn encode_trigger_effect(profile: TriggerProfile) -> [u8; 11] {
             o[2] = byte(end);
             o[3] = byte(force);
         }
-        TriggerProfile::Buzz { start, frequency_hz, force } => {
+        TriggerProfile::Buzz {
+            start,
+            frequency_hz,
+            force,
+        } => {
             o[0] = 0x06;
             o[1] = frequency_hz;
             o[2] = byte(force);
@@ -224,17 +234,26 @@ mod tests {
         let mut bt = [0u8; 78];
         bt[0] = 0x31;
         bt[77] = 0xFF;
-        assert!(matches!(parse_bt_report_31(&bt), Err(HidParseError::InvalidChecksum)));
+        assert!(matches!(
+            parse_bt_report_31(&bt),
+            Err(HidParseError::InvalidChecksum)
+        ));
     }
 
     #[test]
     fn rejects_unexpected_report_id() {
         let mut buf = [0u8; 64];
         buf[0] = 0x05;
-        assert_eq!(parse_usb_report_01(&buf), Err(HidParseError::UnexpectedReportId(0x05)));
+        assert_eq!(
+            parse_usb_report_01(&buf),
+            Err(HidParseError::UnexpectedReportId(0x05))
+        );
         let mut bt = [0u8; 78];
         bt[0] = 0x01;
-        assert_eq!(parse_bt_report_31(&bt), Err(HidParseError::UnexpectedReportId(0x01)));
+        assert_eq!(
+            parse_bt_report_31(&bt),
+            Err(HidParseError::UnexpectedReportId(0x01))
+        );
     }
 
     #[test]
@@ -257,7 +276,10 @@ mod tests {
     #[test]
     fn bt_output_report_31_has_valid_a2_crc32_and_trigger_mode() {
         let cmd = OutputCommand {
-            left_trigger: TriggerProfile::Spring { start: 0.2, force: 0.8 },
+            left_trigger: TriggerProfile::Spring {
+                start: 0.2,
+                force: 0.8,
+            },
             lightbar_rgb: [0xCF, 0x92, 0x4C],
             ..Default::default()
         };
@@ -275,11 +297,19 @@ mod tests {
     fn trigger_modes() {
         assert_eq!(encode_trigger_effect(TriggerProfile::Off)[0], 0x05);
         assert_eq!(
-            encode_trigger_effect(TriggerProfile::Detent { start: 0.0, end: 1.0, force: 0.5 })[0],
+            encode_trigger_effect(TriggerProfile::Detent {
+                start: 0.0,
+                end: 1.0,
+                force: 0.5
+            })[0],
             0x02
         );
         assert_eq!(
-            encode_trigger_effect(TriggerProfile::Buzz { start: 0.0, frequency_hz: 30, force: 1.0 })[0],
+            encode_trigger_effect(TriggerProfile::Buzz {
+                start: 0.0,
+                frequency_hz: 30,
+                force: 1.0
+            })[0],
             0x06
         );
     }
