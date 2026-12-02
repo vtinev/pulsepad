@@ -66,6 +66,19 @@ mod tests {
     }
 
     #[test]
+    fn claim_and_release_roundtrip_for_edge_pid() {
+        let s = ClaimedSlots::new();
+        s.claim(0x054C, 0x0DF2);
+        assert!(should_skip_gilrs_device(
+            Some(0x054C),
+            Some(0x0DF2),
+            &s.snapshot()
+        ));
+        s.release(0x054C, 0x0DF2);
+        assert!(s.snapshot().is_empty());
+    }
+
+    #[test]
     fn claim_and_release_roundtrip() {
         let s = ClaimedSlots::new();
         s.claim(1, 2);

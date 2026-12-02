@@ -121,14 +121,9 @@ mod driver {
 
         fn close(&mut self) {
             if let Some(o) = self.open.take() {
-                let _ = o;
-                self.claimed.release(SONY_VID, self.last_pid());
+                self.claimed.release(SONY_VID, o.pid);
             }
             self.last = None;
-        }
-
-        fn last_pid(&self) -> u16 {
-            self.open.as_ref().map_or(DUALSENSE_PID, |o| o.pid)
         }
     }
 

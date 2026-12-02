@@ -298,6 +298,20 @@ impl HubClient {
     }
 }
 
+impl Drop for HubClient {
+    fn drop(&mut self) {
+        let released = self
+            .shared
+            .focus
+            .compare_exchange(self.id, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok();
+        if released {
+            *lock(&self.shared.output) = OutputCommand::default();
+            self.shared.output_gen.fetch_add(1, Ordering::Release);
+        }
+    }
+}
+
 /// Tries each driver in priority order; the first connected one wins.
 struct ChainDriver {
     drivers: Vec<Box<dyn ControllerDriver>>,
@@ -424,5 +438,29 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         assert!(sent.lock().unwrap().contains(&cmd));
+    }
+
+    #[test]
+    fn dropping_focus_holder_releases_focus_and_stops_output() {
+        let drv = MockDriver::new_dualsense();
+        let sent = drv.sent.clone();
+        let hub = ControllerHub::new_for_test(drv);
+        let a = hub.subscribe();
+        let b = hub.subscribe();
+        a.claim_focus();
+        a.set_output(OutputCommand {
+            rumble_low: 1.0,
+            ..Default::default()
+        });
+        drop(a);
+        assert!(!b.has_focus());
+        assert_eq!(*lock(&hub.shared.output), OutputCommand::default());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while sent.lock().unwrap().last() != Some(&OutputCommand::default())
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(sent.lock().unwrap().last(), Some(&OutputCommand::default()));
     }
 }
