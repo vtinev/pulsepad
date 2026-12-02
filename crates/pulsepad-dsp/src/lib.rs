@@ -1,4 +1,5 @@
 //! PulsePad DSP: response curves, scale/chord quantizer, mod matrix and MIDI router.
+pub mod fx;
 pub mod router;
 pub mod scale;
 
