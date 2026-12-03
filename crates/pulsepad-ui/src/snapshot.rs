@@ -216,6 +216,8 @@ fn snapshot() {
     let shots = [
         ("pulsepad-1120x700.png", Vec2::new(1120.0, 700.0), 1.0, k),
         ("pulsepad-960x600.png", Vec2::new(960.0, 600.0), 1.0, k),
+        ("pulsepad-2000x590.png", Vec2::new(2000.0, 590.0), 1.0, k),
+        ("pulsepad-2000x1100.png", Vec2::new(2000.0, 1100.0), 1.0, k),
         ("pulsepad-1120x700@2x.png", Vec2::new(1120.0, 700.0), 2.0, k),
         (
             "pulsepad-xbox-1120x700.png",

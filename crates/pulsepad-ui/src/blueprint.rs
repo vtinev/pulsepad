@@ -631,8 +631,12 @@ pub fn triangulate(poly: &[Pos2]) -> Vec<[u32; 3]> {
 }
 
 /// Largest rect of aspect [`ASPECT`] centred in `avail`.
+/// Widest the controller drawing is ever painted (points).
+pub const MAX_DRAWING_W: f32 = 760.0;
+
 pub fn fit_rect(avail: Rect) -> Rect {
-    let (w, h) = (avail.width().max(1.0), avail.height().max(1.0));
+    let w = avail.width().clamp(1.0, MAX_DRAWING_W);
+    let h = avail.height().clamp(1.0, MAX_DRAWING_W / ASPECT);
     let (fw, fh) = if w / h > ASPECT {
         (h * ASPECT, h)
     } else {

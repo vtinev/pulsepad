@@ -21,6 +21,8 @@ use visualizer::Visualizer;
 
 /// Height of the bottom hardware rack panel (bays scroll vertically if they ever overflow).
 pub const RACK_HEIGHT: f32 = 156.0;
+/// Least height the spectrum keeps under the controller drawing.
+pub const SPECTRUM_MIN_H: f32 = 120.0;
 
 /// Panel rectangles from the last frame (layout diagnostics / tests).
 #[derive(Clone, Debug)]
@@ -33,6 +35,10 @@ pub struct LayoutReport {
     pub center: Rect,
     /// Per rack bay: `(visible scroll-area rect, content size)`.
     pub rack_bays: Vec<(Rect, Vec2)>,
+    /// The controller drawing as painted.
+    pub blueprint: Rect,
+    /// The spectrum area.
+    pub spectrum: Rect,
 }
 
 impl Default for LayoutReport {
@@ -46,6 +52,8 @@ impl Default for LayoutReport {
             right: z,
             center: z,
             rack_bays: Vec::new(),
+            blueprint: z,
+            spectrum: z,
         }
     }
 }
@@ -165,7 +173,13 @@ impl PulsePadUi {
             .show_inside(ui, |ui| {
                 let area = ui.max_rect();
                 paint_dotted_grid(ui.painter(), area, GRID_SPACING);
-                let split = area.top() + area.height() * 0.58;
+                // The drawing never needs more height than its capped width gives it, and the
+                // spectrum keeps at least SPECTRUM_MIN_H: the drawing shrinks first.
+                let bp_h = (area.height() * 0.58)
+                    .min(blueprint::MAX_DRAWING_W / blueprint::ASPECT + 12.0)
+                    .min(area.height() - SPECTRUM_MIN_H)
+                    .max(0.0);
+                let split = area.top() + bp_h;
                 let bp = Rect::from_min_max(area.min, egui::pos2(area.right(), split))
                     .shrink2(Vec2::new(6.0, 6.0));
                 let vz = Rect::from_min_max(egui::pos2(area.left(), split), area.max)
@@ -196,12 +210,16 @@ impl PulsePadUi {
                     }
                     self.local.blueprint_audition = pad;
                 }
+                self.report.blueprint = blueprint::fit_rect(bp);
+                self.report.spectrum = vz;
                 if visualizer::paint_visualizer(ui, vz, &self.viz) {
                     self.viz.mode = self.viz.mode.next();
                 }
                 area
             });
         rep.center = c.inner;
+        rep.blueprint = self.report.blueprint;
+        rep.spectrum = self.report.spectrum;
         self.report = rep;
     }
 }
@@ -549,6 +567,22 @@ mod tests {
             "{:?}",
             d.actions
         );
+    }
+
+    #[test]
+    fn wide_window_keeps_spectrum_tall_and_drawing_capped() {
+        let st = state(ControllerKind::DualSense);
+        for size in [Vec2::new(2000.0, 590.0), Vec2::new(2000.0, 1100.0)] {
+            let rep = settle(size, &st, true);
+            let (sp, bp, c) = (rep.spectrum, rep.blueprint, rep.center);
+            assert!(sp.height() >= 110.0, "{size:?} spectrum {sp:?}");
+            assert!(bp.width() <= 760.0, "{size:?} drawing {bp:?}");
+            assert!(bp.width() > 300.0, "{size:?} drawing {bp:?}");
+            // In a tall window the height the capped drawing does not use goes to the spectrum.
+            if size.y > 1000.0 {
+                assert!(sp.height() >= c.height() * 0.4, "{size:?} {sp:?} of {c:?}");
+            }
+        }
     }
 
     #[test]
