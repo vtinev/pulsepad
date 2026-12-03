@@ -18,6 +18,7 @@ serde.workspace = true
 ron.workspace = true
 sha2.workspace = true
 egui.workspace = true
+hound = "3.5.1"
 
 [features]
 default = ["gui", "audio", "midi", "hid", "gilrs"]
@@ -28,5 +29,4 @@ hid = ["pulsepad-controller/hid"]
 gilrs = ["pulsepad-controller/gilrs"]
 
 [dev-dependencies]
-hound = "3.5.1"
 pulsepad-controller = { path = "../pulsepad-controller", default-features = false, features = ["test-util"] }

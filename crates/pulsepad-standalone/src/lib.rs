@@ -5,6 +5,7 @@
 pub mod app;
 pub mod audio_host;
 pub mod bridge;
+pub mod export;
 #[cfg(feature = "gui")]
 pub mod gui;
 pub mod midi_host;

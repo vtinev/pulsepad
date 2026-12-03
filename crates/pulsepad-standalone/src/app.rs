@@ -3,7 +3,8 @@
 //! Everything here is driven through traits ([`AudioBackend`], [`MidiBackend`]) so the whole
 //! bridge is testable without devices.
 use crate::audio_host::{
-    build_engine, AudioBackend, AudioConfig, AudioHost, EngineHandles, LoopShared, Meters,
+    build_engine, AudioBackend, AudioConfig, AudioHost, EngineHandles, ExportBuf, LoopShared,
+    Meters,
 };
 use crate::bridge::apply_param;
 use crate::midi_host::{select_midi_port, MidiBackend, NO_MIDI_LABEL};
@@ -15,7 +16,7 @@ use pulsepad_controller::{ControllerHub, HubClient};
 use pulsepad_core::{KitKind, PadSampleRef, Preset, PAD_COUNT};
 use pulsepad_dsp::{
     factory_presets, generate_factory_kit, generate_lofi_kit, EngineCommand, EngineTelemetry,
-    LayerState, LooperCommand, PresetStore, Transport,
+    LayerState, LooperCommand, PresetStore, Transport, MAX_LOOP_SECONDS,
 };
 use pulsepad_ui::{
     AudioSettingsChange, ControllerEntry, LoopAction, LoopLayer, LoopTransport, LoopView,
@@ -161,6 +162,13 @@ pub struct HostApp {
     loop_metronome: Option<bool>,
     /// Status note set when an audio restart threw a loop away.
     loop_note: String,
+    export_dir: PathBuf,
+    export_tx: Option<Producer<ExportBuf>>,
+    export_rx: Option<Consumer<ExportBuf>>,
+    /// An export is in flight (audio thread copying, or the WAV being written).
+    exporting: bool,
+    export_done_tx: Sender<Result<PathBuf, String>>,
+    export_done_rx: Receiver<Result<PathBuf, String>>,
     /// Added to `Instant::now()` so tests can hold buttons without sleeping.
     #[cfg(test)]
     time_shift: std::time::Duration,
@@ -210,6 +218,7 @@ impl HostApp {
         preset_dir: PathBuf,
         settings_path: PathBuf,
         library: SampleLibrary,
+        export_dir: PathBuf,
     ) -> (Self, Consumer<f32>) {
         let (fft_out, fft_rx) = RingBuffer::<f32>::new(UI_FFT_RING);
         let midi_status = MidiStatus::default();
@@ -240,6 +249,7 @@ impl HostApp {
         };
         let ui_client = hub.subscribe();
         let (save_tx, save_rx) = mpsc::channel();
+        let (export_done_tx, export_done_rx) = mpsc::channel();
         let mut app = Self {
             hub,
             ui_client,
@@ -273,6 +283,12 @@ impl HostApp {
             loop_state: None,
             loop_metronome: None,
             loop_note: String::new(),
+            export_dir,
+            export_tx: None,
+            export_rx: None,
+            exporting: false,
+            export_done_tx,
+            export_done_rx,
             #[cfg(test)]
             time_shift: std::time::Duration::ZERO,
             #[cfg(test)]
@@ -456,6 +472,9 @@ impl HostApp {
                 }
                 self.loop_tx = Some(h.loop_tx);
                 self.loop_state = Some(h.loop_state);
+                self.export_tx = Some(h.export_tx);
+                self.export_rx = Some(h.export_rx);
+                self.exporting = false; // a buffer in flight went with the old engine
                 self.send_loop_setup();
                 h.gain.set(self.settings.master_volume);
                 self.gain = Some(h.gain);
@@ -480,6 +499,9 @@ impl HostApp {
                 self.gain = None;
                 self.loop_tx = None;
                 self.loop_state = None;
+                self.export_tx = None;
+                self.export_rx = None;
+                self.exporting = false;
             }
         }
     }
@@ -561,11 +583,64 @@ impl HostApp {
                 LooperCommand::SetOffsetMs(self.settings.loop_offset_ms)
             }
             LoopAction::Export => {
-                self.status = "export not available yet".into();
+                self.start_export();
                 return;
             }
         };
         self.send_loop(cmd);
+    }
+
+    /// Hand the audio thread a buffer to fill with one pass of the loop mix.
+    fn start_export(&mut self) {
+        if self.exporting {
+            return;
+        }
+        if !self.loop_has_layers() {
+            self.status = "nothing to export: record a loop first".into();
+            return;
+        }
+        let frames = (MAX_LOOP_SECONDS * self.sample_rate as f32).ceil() as usize;
+        let buf = ExportBuf {
+            data: vec![0.0; 2 * frames],
+            frames: 0,
+        };
+        match self.export_tx.as_mut().map(|tx| tx.push(buf)) {
+            Some(Ok(())) => self.exporting = true,
+            _ => self.status = "export: audio is not running".into(),
+        }
+    }
+
+    /// Take a filled export buffer back and write it off the UI thread; report the result.
+    fn poll_export(&mut self) {
+        if let Some(buf) = self.export_rx.as_mut().and_then(|rx| rx.pop().ok()) {
+            let n = (2 * buf.frames).min(buf.data.len());
+            if buf.data[..n].iter().all(|&x| x == 0.0) {
+                self.status = "nothing to export: the loop is silent".into();
+                self.exporting = false;
+            } else {
+                let (dir, sr, tx) = (
+                    self.export_dir.clone(),
+                    self.sample_rate,
+                    self.export_done_tx.clone(),
+                );
+                let secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                std::thread::spawn(move || {
+                    let name = crate::export::export_name(secs);
+                    let r = crate::export::write_loop_wav(&dir, &name, sr, &buf.data[..n]);
+                    let _ = tx.send(r);
+                });
+            }
+        }
+        while let Ok(r) = self.export_done_rx.try_recv() {
+            self.exporting = false;
+            self.status = match r {
+                Ok(p) => format!("exported {}", p.display()),
+                Err(e) => format!("export: {e}"),
+            };
+        }
     }
 
     fn now(&self) -> std::time::Instant {
@@ -850,6 +925,7 @@ impl HostApp {
         }
         let snap = self.ui_client.snapshot();
         self.controller_buttons(&snap);
+        self.poll_export();
         if self.preset_dirty {
             self.queue_params();
         }
@@ -974,7 +1050,7 @@ impl HostApp {
         v.status.clone_from(&self.status);
         v.current_midi_out = self.current_midi.clone();
         v.master_volume = Some(self.settings.master_volume);
-        let offset_ms = self.settings.loop_offset_ms;
+        let (offset_ms, exporting) = (self.settings.loop_offset_ms, self.exporting);
         v.looper = self.loop_state.as_ref().map(|s| {
             let t = s.get();
             LoopView {
@@ -998,7 +1074,7 @@ impl HostApp {
                 bars: t.bars,
                 beat_pos: t.beat_pos,
                 offset_ms,
-                exporting: false,
+                exporting,
             }
         });
         &self.view
@@ -1096,6 +1172,7 @@ mod tests {
             dir.join("presets"),
             dir.join("settings.ron"),
             SampleLibrary::new(dir.join("samples")),
+            dir.join("exports"),
         );
         Rig {
             app,
@@ -1862,6 +1939,7 @@ mod tests {
             dir.join("presets"),
             dir.join("settings.ron"),
             SampleLibrary::new(dir.join("samples")),
+            dir.join("exports"),
         );
         assert_eq!(app.tick().status, "audio: no audio output devices found");
     }
@@ -2185,6 +2263,127 @@ mod tests {
             "{}",
             r.app.status()
         );
+        let _ = std::fs::remove_dir_all(&r.dir);
+    }
+
+    // ----- export -----
+
+    fn wavs(dir: &std::path::Path) -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .map(|d| {
+                d.filter_map(|e| e.ok().map(|e| e.path()))
+                    .filter(|p| p.extension().is_some_and(|x| x == "wav"))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Render and tick until the export finishes (or panic after 10 s).
+    fn finish_export(r: &mut Rig) -> Vec<bool> {
+        let mut seen = Vec::new();
+        let t = Instant::now();
+        loop {
+            render_frames(r, 1024);
+            let v = r.app.tick().looper.clone().unwrap();
+            seen.push(v.exporting);
+            if !v.exporting && seen.contains(&true) {
+                return seen;
+            }
+            assert!(
+                t.elapsed() < Duration::from_secs(10),
+                "export never finished"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn export_writes_one_pass_and_reports_the_path() {
+        let mut r = rig("export", pressed(&[]));
+        r.app
+            .handle_action(UiAction::AuditionPad { pad: 4, down: true });
+        r.app.tick(); // deliver the pad press before recording
+        record_layer(&mut r);
+        r.app.handle_action(UiAction::AuditionPad {
+            pad: 4,
+            down: false,
+        });
+        r.app.handle_action(UiAction::Loop(LoopAction::Export));
+        assert!(r.app.tick().looper.clone().unwrap().exporting);
+        finish_export(&mut r);
+        let files = wavs(&r.dir.join("exports"));
+        assert_eq!(files.len(), 1, "{files:?}");
+        let path = files[0].display().to_string();
+        assert!(r.app.status().contains(&path), "{}", r.app.status());
+        let wav = hound::WavReader::open(&files[0]).unwrap();
+        assert_eq!(wav.duration() as usize, LOOP_BAR, "one pass of the loop");
+        let _ = std::fs::remove_dir_all(&r.dir);
+    }
+
+    #[test]
+    fn export_with_nothing_to_write_only_shows_a_status() {
+        let mut r = rig("export-none", pressed(&[]));
+        r.app.handle_action(UiAction::Loop(LoopAction::Export));
+        render_frames(&r, 1024);
+        r.app.tick();
+        assert!(
+            r.app.status().contains("nothing to export"),
+            "{}",
+            r.app.status()
+        );
+        // A recorded but fully muted loop is silent: nothing to export either.
+        r.app
+            .handle_action(UiAction::AuditionPad { pad: 4, down: true });
+        r.app.tick(); // deliver the pad press before recording
+        record_layer(&mut r);
+        r.app
+            .handle_action(UiAction::Loop(LoopAction::SetLayerMuted {
+                layer: 0,
+                muted: true,
+            }));
+        render_frames(&r, 1024);
+        r.app.status.clear();
+        r.app.handle_action(UiAction::Loop(LoopAction::Export));
+        let t = Instant::now();
+        while !r.app.status().contains("nothing to export") {
+            assert!(t.elapsed() < Duration::from_secs(10), "{}", r.app.status());
+            render_frames(&r, 1024);
+            r.app.tick();
+        }
+        assert!(wavs(&r.dir.join("exports")).is_empty());
+        let _ = std::fs::remove_dir_all(&r.dir);
+    }
+
+    #[test]
+    fn export_to_an_unwritable_folder_shows_the_error() {
+        let mut r = rig("export-blocked", pressed(&[]));
+        std::fs::create_dir_all(&r.dir).unwrap();
+        std::fs::write(r.dir.join("exports"), b"a file, not a folder").unwrap();
+        r.app
+            .handle_action(UiAction::AuditionPad { pad: 4, down: true });
+        r.app.tick(); // deliver the pad press before recording
+        record_layer(&mut r);
+        r.app.handle_action(UiAction::Loop(LoopAction::Export));
+        finish_export(&mut r);
+        assert!(r.app.status().starts_with("export: "), "{}", r.app.status());
+        let _ = std::fs::remove_dir_all(&r.dir);
+    }
+
+    #[test]
+    fn a_second_export_while_one_runs_is_ignored() {
+        let mut r = rig("export-twice", pressed(&[]));
+        r.app
+            .handle_action(UiAction::AuditionPad { pad: 4, down: true });
+        r.app.tick(); // deliver the pad press before recording
+        record_layer(&mut r);
+        r.app.handle_action(UiAction::Loop(LoopAction::Export));
+        r.app.handle_action(UiAction::Loop(LoopAction::Export));
+        finish_export(&mut r);
+        render_frames(&r, 4096);
+        r.app.tick();
+        std::thread::sleep(Duration::from_millis(100));
+        r.app.tick();
+        assert_eq!(wavs(&r.dir.join("exports")).len(), 1);
         let _ = std::fs::remove_dir_all(&r.dir);
     }
 }

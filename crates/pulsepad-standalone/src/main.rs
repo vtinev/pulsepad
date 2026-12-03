@@ -23,6 +23,7 @@ fn main() {
         default_preset_dir(),
         pulsepad_standalone::settings::default_settings_path(),
         SampleLibrary::new(default_library_dir()),
+        pulsepad_standalone::export::default_export_dir(),
     );
     #[cfg(feature = "gui")]
     if let Err(e) = pulsepad_standalone::gui::run(host, fft_rx) {
