@@ -3,7 +3,7 @@
 //! Everything here is driven through traits ([`AudioBackend`], [`MidiBackend`]) so the whole
 //! bridge is testable without devices.
 use crate::audio_host::{
-    build_engine, AudioBackend, AudioConfig, AudioHost, EngineHandles, Meters,
+    build_engine, AudioBackend, AudioConfig, AudioHost, EngineHandles, LoopShared, Meters,
 };
 use crate::bridge::apply_param;
 use crate::midi_host::{select_midi_port, MidiBackend, NO_MIDI_LABEL};
@@ -15,9 +15,12 @@ use pulsepad_controller::{ControllerHub, HubClient};
 use pulsepad_core::{KitKind, PadSampleRef, Preset, PAD_COUNT};
 use pulsepad_dsp::{
     factory_presets, generate_factory_kit, generate_lofi_kit, EngineCommand, EngineTelemetry,
-    PresetStore,
+    LayerState, LooperCommand, PresetStore, Transport,
 };
-use pulsepad_ui::{AudioSettingsChange, ControllerEntry, ParamChange, UiAction, UiViewState};
+use pulsepad_ui::{
+    AudioSettingsChange, ControllerEntry, LoopAction, LoopLayer, LoopTransport, LoopView,
+    ParamChange, UiAction, UiViewState,
+};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -80,6 +83,43 @@ pub fn default_preset_dir() -> PathBuf {
         .join("presets")
 }
 
+/// Hold time that turns a Create / Options press into Clear / Undo.
+const LOOP_HOLD: std::time::Duration = std::time::Duration::from_millis(600);
+
+/// One Create or Options press: when it started, and whether it has already acted (a hold
+/// fired) or must not act (the panic chord was down during it).
+#[derive(Copy, Clone, Debug, Default)]
+struct Press {
+    since: Option<std::time::Instant>,
+    spent: bool,
+}
+
+impl Press {
+    /// Advance by one tick; returns `Some(true)` for a hold that just reached LOOP_HOLD,
+    /// `Some(false)` for a tap that was just released, `None` otherwise.
+    fn step(&mut self, down: bool, chord: bool, now: std::time::Instant) -> Option<bool> {
+        if chord {
+            self.spent = true;
+        }
+        match (down, self.since) {
+            (true, None) => {
+                self.since = Some(now);
+                self.spent = chord;
+                None
+            }
+            (true, Some(t)) if !self.spent && now.duration_since(t) >= LOOP_HOLD => {
+                self.spent = true;
+                Some(true)
+            }
+            (false, Some(_)) => {
+                self.since = None;
+                (!std::mem::take(&mut self.spent)).then_some(false)
+            }
+            _ => None,
+        }
+    }
+}
+
 pub struct HostApp {
     hub: Arc<ControllerHub>,
     ui_client: HubClient,
@@ -112,6 +152,21 @@ pub struct HostApp {
     kit: KitKind,
     /// Controller buttons at the last tick (for L3 / R3 / PS presses).
     prev_buttons: u32,
+    /// Create / Options presses in progress (tap vs hold for the looper).
+    create_press: Press,
+    options_press: Press,
+    loop_tx: Option<Producer<LooperCommand>>,
+    loop_state: Option<Arc<LoopShared>>,
+    /// Metronome choice made this session (`None`: the looper's default).
+    loop_metronome: Option<bool>,
+    /// Status note set when an audio restart threw a loop away.
+    loop_note: String,
+    /// Added to `Instant::now()` so tests can hold buttons without sleeping.
+    #[cfg(test)]
+    time_shift: std::time::Duration,
+    /// Every command sent to the looper, in order.
+    #[cfg(test)]
+    loop_sent: Vec<LooperCommand>,
     /// Every sample sent to the engine (pad, source file; empty for the factory sound).
     #[cfg(test)]
     swaps: Vec<(usize, PathBuf)>,
@@ -212,6 +267,16 @@ impl HostApp {
             preset_gen: 0,
             kit: KitKind::Classic,
             prev_buttons: 0,
+            create_press: Press::default(),
+            options_press: Press::default(),
+            loop_tx: None,
+            loop_state: None,
+            loop_metronome: None,
+            loop_note: String::new(),
+            #[cfg(test)]
+            time_shift: std::time::Duration::ZERO,
+            #[cfg(test)]
+            loop_sent: Vec::new(),
             #[cfg(test)]
             swaps: Vec::new(),
             #[cfg(test)]
@@ -386,6 +451,12 @@ impl HostApp {
                 self.cmd_tx = Some(h.cmd_tx);
                 self.telemetry_rx = Some(h.telemetry_rx);
                 self.meters = Some(h.meters);
+                if self.loop_has_layers() {
+                    self.loop_note = "loop cleared (audio restarted)".into();
+                }
+                self.loop_tx = Some(h.loop_tx);
+                self.loop_state = Some(h.loop_state);
+                self.send_loop_setup();
                 h.gain.set(self.settings.master_volume);
                 self.gain = Some(h.gain);
                 self.worker.attach(h.feed);
@@ -400,12 +471,108 @@ impl HostApp {
                 }
             }
             None => {
+                if self.loop_has_layers() {
+                    self.loop_note = "loop cleared (audio stopped)".into();
+                }
                 self.cmd_tx = None;
                 self.telemetry_rx = None;
                 self.meters = None;
                 self.gain = None;
+                self.loop_tx = None;
+                self.loop_state = None;
             }
         }
+    }
+
+    fn loop_has_layers(&self) -> bool {
+        self.loop_state
+            .as_ref()
+            .is_some_and(|s| s.get().layers.iter().any(|l| *l != LayerState::Empty))
+    }
+
+    /// Re-apply the remembered looper setup to a fresh looper.
+    fn send_loop_setup(&mut self) {
+        let s = &self.settings;
+        let mut cmds = vec![
+            LooperCommand::SetBpm(s.loop_bpm),
+            LooperCommand::SetBeatsPerBar(s.loop_beats),
+            LooperCommand::SetOffsetMs(s.loop_offset_ms),
+        ];
+        if let Some(on) = self.loop_metronome {
+            cmds.push(LooperCommand::SetMetronome(on));
+        }
+        for c in cmds {
+            self.send_loop(c);
+        }
+    }
+
+    /// Queue one looper command; a full queue drops it and says so (never blocks).
+    fn send_loop(&mut self, c: LooperCommand) {
+        #[cfg(test)]
+        self.loop_sent.push(c);
+        if let Some(tx) = self.loop_tx.as_mut() {
+            if tx.push(c).is_err() {
+                self.status = "looper busy: command dropped".into();
+            }
+        }
+    }
+
+    /// The looper only accepts tempo / meter while it is idle; remember only what it takes.
+    fn loop_idle(&self) -> bool {
+        self.loop_state
+            .as_ref()
+            .is_none_or(|s| s.get().transport == Transport::Idle)
+    }
+
+    fn loop_action(&mut self, a: LoopAction) {
+        let cmd = match a {
+            LoopAction::Record => LooperCommand::Record,
+            LoopAction::PlayStop => LooperCommand::PlayStop,
+            LoopAction::Undo => LooperCommand::Undo,
+            LoopAction::Clear => LooperCommand::Clear,
+            LoopAction::SetBpm(v) => {
+                if self.loop_idle() {
+                    self.settings.loop_bpm = v;
+                    self.settings = std::mem::take(&mut self.settings).normalized();
+                    self.save_settings();
+                }
+                LooperCommand::SetBpm(v)
+            }
+            LoopAction::SetBeatsPerBar(v) => {
+                if self.loop_idle() {
+                    self.settings.loop_beats = v;
+                    self.settings = std::mem::take(&mut self.settings).normalized();
+                    self.save_settings();
+                }
+                LooperCommand::SetBeatsPerBar(v)
+            }
+            LoopAction::SetMetronome(on) => {
+                self.loop_metronome = Some(on);
+                LooperCommand::SetMetronome(on)
+            }
+            LoopAction::SetLayerMuted { layer, muted } => LooperCommand::SetLayerMuted {
+                layer: layer.min(u8::MAX as usize) as u8,
+                muted,
+            },
+            LoopAction::SetOffsetMs(v) => {
+                self.settings.loop_offset_ms = v;
+                self.settings = std::mem::take(&mut self.settings).normalized();
+                self.save_settings();
+                LooperCommand::SetOffsetMs(self.settings.loop_offset_ms)
+            }
+            LoopAction::Export => {
+                self.status = "export not available yet".into();
+                return;
+            }
+        };
+        self.send_loop(cmd);
+    }
+
+    fn now(&self) -> std::time::Instant {
+        #[cfg(test)]
+        return std::time::Instant::now() + self.time_shift;
+        #[cfg(not(test))]
+        std::time::Instant::now()
     }
 
     fn refresh_devices(&mut self) {
@@ -519,6 +686,7 @@ impl HostApp {
             UiAction::AuditionPad { pad, down } => {
                 self.queue(EngineCommand::Audition { pad, down })
             }
+            UiAction::Loop(a) => self.loop_action(a),
             UiAction::SetMasterVolume(v) => {
                 self.settings.master_volume = v;
                 self.settings = std::mem::take(&mut self.settings).normalized();
@@ -616,7 +784,7 @@ impl HostApp {
                         self.settings.buffer_size = saved.buffer_size;
                     }
                     chosen = true;
-                    String::new()
+                    std::mem::take(&mut self.loop_note)
                 }
                 Err(e) => format!("audio: {e}"),
             };
@@ -710,12 +878,34 @@ impl HostApp {
     }
 
     /// App-level controller buttons, on press: L3 latch, R3 arpeggiator, PS next preset
-    /// (previous with L1 held).
+    /// (previous with L1 held). Looper: Create tap = Record, hold = Clear; Options tap =
+    /// Play/Stop, hold = Undo; never while both are down (the engine's panic chord).
     /// (Mute and the touchpad click are handled by the engine.)
     fn controller_buttons(&mut self, snap: &pulsepad_core::ControllerSnapshot) {
         use pulsepad_core::ControlId;
         let now = if snap.connected { snap.buttons } else { 0 };
         let prev = std::mem::replace(&mut self.prev_buttons, now);
+        if !snap.connected {
+            // A lost controller is not a release.
+            self.create_press = Press::default();
+            self.options_press = Press::default();
+        } else {
+            let (c, o) = (
+                snap.button(ControlId::Create),
+                snap.button(ControlId::Options),
+            );
+            let t = self.now();
+            match self.create_press.step(c, c && o, t) {
+                Some(true) => self.loop_action(LoopAction::Clear),
+                Some(false) => self.loop_action(LoopAction::Record),
+                None => {}
+            }
+            match self.options_press.step(o, c && o, t) {
+                Some(true) => self.loop_action(LoopAction::Undo),
+                Some(false) => self.loop_action(LoopAction::PlayStop),
+                None => {}
+            }
+        }
         let pressed = |id: ControlId| {
             id.button_bit()
                 .is_some_and(|b| now & !prev & (1u32 << b) != 0)
@@ -784,6 +974,33 @@ impl HostApp {
         v.status.clone_from(&self.status);
         v.current_midi_out = self.current_midi.clone();
         v.master_volume = Some(self.settings.master_volume);
+        let offset_ms = self.settings.loop_offset_ms;
+        v.looper = self.loop_state.as_ref().map(|s| {
+            let t = s.get();
+            LoopView {
+                transport: match t.transport {
+                    Transport::Idle => LoopTransport::Idle,
+                    Transport::CountIn => LoopTransport::CountIn,
+                    Transport::Recording => LoopTransport::Recording,
+                    Transport::Playing => LoopTransport::Playing,
+                    Transport::Stopped => LoopTransport::Stopped,
+                },
+                layers: t.layers.map(|l| match l {
+                    LayerState::Empty => LoopLayer::Empty,
+                    LayerState::Armed => LoopLayer::Armed,
+                    LayerState::Recording => LoopLayer::Recording,
+                    LayerState::Playing => LoopLayer::Playing,
+                    LayerState::Muted => LoopLayer::Muted,
+                }),
+                bpm: t.bpm,
+                beats_per_bar: t.beats_per_bar,
+                metronome: t.metronome,
+                bars: t.bars,
+                beat_pos: t.beat_pos,
+                offset_ms,
+                exporting: false,
+            }
+        });
         &self.view
     }
 }
@@ -1789,6 +2006,185 @@ mod tests {
         wait_for("CC123 on all 16 channels", || {
             all_notes_off_on_every_channel(&r.log)
         });
+        let _ = std::fs::remove_dir_all(&r.dir);
+    }
+
+    // ----- looper -----
+
+    const LOOP_BAR: usize = 96_000; // one 4/4 bar at 120 BPM, 48 kHz
+
+    fn buttons(r: &mut Rig, ids: &[ControlId]) {
+        let snap = pressed(ids);
+        r.app.controller_buttons(&snap);
+    }
+
+    fn tap(r: &mut Rig, id: ControlId) {
+        buttons(r, &[id]);
+        buttons(r, &[]);
+    }
+
+    fn hold(r: &mut Rig, id: ControlId) {
+        buttons(r, &[id]);
+        r.app.time_shift += Duration::from_millis(600);
+        buttons(r, &[id]);
+        buttons(r, &[]);
+    }
+
+    fn render_frames(r: &Rig, frames: usize) {
+        for _ in 0..frames.div_ceil(128) {
+            r.null.render(128).expect("stream open");
+        }
+    }
+
+    fn loop_view(r: &mut Rig) -> LoopView {
+        render_frames(r, 128);
+        r.app
+            .tick()
+            .looper
+            .clone()
+            .expect("standalone has a looper")
+    }
+
+    /// 120 BPM; count-in, one bar, closed. Leaves the loop playing.
+    fn record_layer(r: &mut Rig) {
+        r.app
+            .handle_action(UiAction::Loop(LoopAction::SetBpm(120.0)));
+        tap(r, ControlId::Create);
+        render_frames(r, 2 * LOOP_BAR);
+        tap(r, ControlId::Create);
+        let v = loop_view(r);
+        assert_eq!(v.transport, LoopTransport::Playing);
+    }
+
+    #[test]
+    fn create_and_options_drive_the_looper() {
+        let mut r = rig("looper-buttons", pressed(&[]));
+        r.app
+            .handle_action(UiAction::Loop(LoopAction::SetBpm(120.0)));
+        tap(&mut r, ControlId::Create);
+        assert_eq!(loop_view(&mut r).transport, LoopTransport::CountIn);
+        render_frames(&r, 2 * LOOP_BAR);
+        tap(&mut r, ControlId::Create);
+        assert_eq!(loop_view(&mut r).transport, LoopTransport::Playing);
+        // Overdub one pass, then stop.
+        tap(&mut r, ControlId::Create);
+        render_frames(&r, 2 * LOOP_BAR + 1024);
+        assert_eq!(loop_view(&mut r).layers[1], LoopLayer::Playing);
+        tap(&mut r, ControlId::Options);
+        assert_eq!(loop_view(&mut r).transport, LoopTransport::Stopped);
+        hold(&mut r, ControlId::Options);
+        let v = loop_view(&mut r);
+        assert_eq!(
+            v.layers[1],
+            LoopLayer::Empty,
+            "undo removed the newest layer"
+        );
+        assert_eq!(v.layers[0], LoopLayer::Playing);
+        hold(&mut r, ControlId::Create);
+        let v = loop_view(&mut r);
+        assert_eq!(v.transport, LoopTransport::Idle);
+        assert_eq!(v.layers, [LoopLayer::Empty; 4]);
+        assert_eq!(
+            r.app.loop_sent.last(),
+            Some(&LooperCommand::Clear),
+            "a hold fires once; its release does nothing"
+        );
+        let _ = std::fs::remove_dir_all(&r.dir);
+    }
+
+    #[test]
+    fn panic_chord_never_reaches_the_looper() {
+        let mut r = rig("looper-chord", pressed(&[]));
+        let before = r.app.loop_sent.len();
+        let (c, o) = (ControlId::Create, ControlId::Options);
+        for (first, second, release_first) in
+            [(c, o, true), (c, o, false), (o, c, true), (o, c, false)]
+        {
+            buttons(&mut r, &[first]);
+            buttons(&mut r, &[first, second]);
+            r.app.time_shift += Duration::from_millis(700);
+            buttons(&mut r, &[first, second]);
+            buttons(&mut r, &[if release_first { second } else { first }]);
+            buttons(&mut r, &[]);
+        }
+        assert_eq!(r.app.loop_sent.len(), before, "{:?}", r.app.loop_sent);
+        assert_eq!(loop_view(&mut r).transport, LoopTransport::Idle);
+        let _ = std::fs::remove_dir_all(&r.dir);
+    }
+
+    #[test]
+    fn two_quick_create_taps_cancel_the_count_in() {
+        let mut r = rig("looper-cancel", pressed(&[]));
+        tap(&mut r, ControlId::Create);
+        render_frames(&r, 4_800);
+        tap(&mut r, ControlId::Create);
+        assert_eq!(loop_view(&mut r).transport, LoopTransport::Idle);
+        let _ = std::fs::remove_dir_all(&r.dir);
+    }
+
+    #[test]
+    fn loop_settings_survive_restart() {
+        let dir =
+            std::env::temp_dir().join(format!("pulsepad-test-loopset-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut r = rig_with(dir.clone(), pressed(&[]), &["Fake A"]);
+        r.app
+            .handle_action(UiAction::Loop(LoopAction::SetBpm(92.0)));
+        r.app
+            .handle_action(UiAction::Loop(LoopAction::SetBeatsPerBar(10)));
+        r.app
+            .handle_action(UiAction::Loop(LoopAction::SetOffsetMs(25.0)));
+        drop(r);
+        let mut r = rig_with(dir.clone(), pressed(&[]), &["Fake A"]);
+        let v = loop_view(&mut r);
+        assert_eq!((v.bpm, v.beats_per_bar, v.offset_ms), (92.0, 10, 25.0));
+        drop(r);
+        std::fs::write(
+            dir.join("settings.ron"),
+            "(loop_bpm: 500.0, loop_beats: 30, loop_offset_ms: -999.0)",
+        )
+        .unwrap();
+        let mut r = rig_with(dir.clone(), pressed(&[]), &["Fake A"]);
+        let v = loop_view(&mut r);
+        assert_eq!((v.bpm, v.beats_per_bar, v.offset_ms), (180.0, 12, -100.0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audio_restart_clears_the_loop_and_says_so() {
+        let mut r = rig("looper-restart", pressed(&[]));
+        r.app
+            .handle_action(UiAction::Loop(LoopAction::SetMetronome(false)));
+        r.app
+            .handle_action(UiAction::Loop(LoopAction::SetOffsetMs(-20.0)));
+        record_layer(&mut r);
+        let restart = |r: &mut Rig, b: u32| {
+            r.app
+                .handle_action(UiAction::OpenAudioSettings(AudioSettingsChange {
+                    buffer_size: Some(b),
+                    ..Default::default()
+                }));
+        };
+        restart(&mut r, 256);
+        let v = loop_view(&mut r);
+        assert_eq!(v.layers, [LoopLayer::Empty; 4]);
+        assert!(
+            r.app.status().contains("loop cleared"),
+            "{}",
+            r.app.status()
+        );
+        assert_eq!(
+            (v.bpm, v.beats_per_bar, v.metronome, v.offset_ms),
+            (120.0, 4, false, -20.0)
+        );
+        assert!(r.app.loop_sent.contains(&LooperCommand::SetOffsetMs(-20.0)));
+        restart(&mut r, 128);
+        loop_view(&mut r);
+        assert!(
+            !r.app.status().contains("loop cleared"),
+            "{}",
+            r.app.status()
+        );
         let _ = std::fs::remove_dir_all(&r.dir);
     }
 }

@@ -1325,7 +1325,7 @@ mod loop_tests {
         r.pad(true);
         r.render(SR as usize / 2);
         note_ons(&mut r);
-        let mut count = |r: &mut Rig| {
+        let count = |r: &mut Rig| {
             let mut n = 0;
             for _ in 0..(6 * SR as usize / CHUNK) {
                 r.render(CHUNK);

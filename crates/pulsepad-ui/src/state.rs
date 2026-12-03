@@ -40,6 +40,60 @@ pub struct UiViewState {
     pub pad_sample_names: Vec<(usize, String)>,
     /// Output level `0..=1`; `None` hides the control (plugin: the host owns the level).
     pub master_volume: Option<f32>,
+    /// The audio looper (standalone only; `None` in the plugin).
+    pub looper: Option<LoopView>,
+}
+
+/// Looper transport, as shown in the UI (mirrors the engine's).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum LoopTransport {
+    #[default]
+    Idle,
+    CountIn,
+    Recording,
+    Playing,
+    Stopped,
+}
+
+/// One looper layer, as shown in the UI (mirrors the engine's).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum LoopLayer {
+    #[default]
+    Empty,
+    Armed,
+    Recording,
+    Playing,
+    Muted,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LoopView {
+    pub transport: LoopTransport,
+    pub layers: [LoopLayer; 4],
+    pub bpm: f32,
+    pub beats_per_bar: u8,
+    pub metronome: bool,
+    /// Loop length in bars (0 before the first layer closes).
+    pub bars: u16,
+    /// Position in the loop (or count-in) in beats.
+    pub beat_pos: f32,
+    pub offset_ms: f32,
+    pub exporting: bool,
+}
+
+/// Looper requests from the UI or the controller.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LoopAction {
+    Record,
+    PlayStop,
+    Undo,
+    Clear,
+    SetBpm(f32),
+    SetBeatsPerBar(u8),
+    SetMetronome(bool),
+    SetLayerMuted { layer: usize, muted: bool },
+    SetOffsetMs(f32),
+    Export,
 }
 
 /// Preset / control edits. One variant per editable value so a plugin bridge can map each to a param.
@@ -153,4 +207,6 @@ pub enum UiAction {
     },
     /// Standalone output level `0..=1`.
     SetMasterVolume(f32),
+    /// Standalone looper.
+    Loop(LoopAction),
 }

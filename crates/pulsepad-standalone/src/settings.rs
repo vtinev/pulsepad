@@ -1,4 +1,4 @@
-//! Remembered user choices: audio device, buffer size, MIDI output and preset.
+//! Remembered user choices: audio device, buffer size, MIDI output, preset and looper setup.
 //!
 //! Stored as RON in `<config_dir>/pulsepad/settings.ron`. A missing, empty or damaged file gives
 //! the defaults; every value read is cleaned. Saving writes `settings.ron.tmp` and renames it, so
@@ -23,6 +23,12 @@ pub struct AppSettings {
     pub preset_name: Option<String>,
     /// Output level `0..=1` applied after everything else (1 = unchanged).
     pub master_volume: f32,
+    /// Looper recording offset in ms, `-100..=100` (on top of the reported latency).
+    pub loop_offset_ms: f32,
+    /// Looper tempo, `60..=180`.
+    pub loop_bpm: f32,
+    /// Looper beats per bar, `2..=12`.
+    pub loop_beats: u8,
 }
 
 impl Default for AppSettings {
@@ -33,6 +39,9 @@ impl Default for AppSettings {
             midi_out: None,
             preset_name: None,
             master_volume: 1.0,
+            loop_offset_ms: 0.0,
+            loop_bpm: 80.0,
+            loop_beats: 4,
         }
     }
 }
@@ -71,6 +80,17 @@ impl AppSettings {
             } else {
                 1.0
             },
+            loop_offset_ms: if self.loop_offset_ms.is_finite() {
+                self.loop_offset_ms.clamp(-100.0, 100.0)
+            } else {
+                0.0
+            },
+            loop_bpm: if self.loop_bpm.is_finite() {
+                self.loop_bpm.clamp(60.0, 180.0)
+            } else {
+                80.0
+            },
+            loop_beats: self.loop_beats.clamp(2, 12),
         }
     }
 
@@ -110,6 +130,9 @@ mod tests {
             midi_out: Some(MIDI_OFF.into()),
             preset_name: Some("02 · Warm Lo-Fi Chords + Kit".into()),
             master_volume: 0.8,
+            loop_offset_ms: -12.5,
+            loop_bpm: 92.0,
+            loop_beats: 7,
         };
         s.save(&path).unwrap();
         assert_eq!(AppSettings::load(&path), s);
@@ -161,6 +184,34 @@ mod tests {
         let s = AppSettings::load(&p);
         assert_eq!(s.output_device, None);
         assert_eq!(s.preset_name.unwrap().len(), MAX_NAME);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn loop_setup_defaults_and_is_cleaned() {
+        let d = dir("loop");
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("l.ron");
+        for (raw, want) in [
+            ("", (0.0f32, 80.0f32, 4u8)),
+            (
+                "(loop_offset_ms: 250, loop_bpm: 20, loop_beats: 1)",
+                (100.0, 60.0, 2),
+            ),
+            (
+                "(loop_offset_ms: -250, loop_bpm: 900, loop_beats: 99)",
+                (-100.0, 180.0, 12),
+            ),
+            ("(loop_offset_ms: NaN, loop_bpm: NaN)", (0.0, 80.0, 4)),
+        ] {
+            std::fs::write(&p, raw).unwrap();
+            let s = AppSettings::load(&p);
+            assert_eq!(
+                (s.loop_offset_ms, s.loop_bpm, s.loop_beats),
+                want,
+                "{raw:?}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 

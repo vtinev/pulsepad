@@ -48,5 +48,7 @@ pub fn handle_action(shared: &Shared, w: &mut impl ParamWriter, action: UiAction
         UiAction::OpenAudioSettings(_) => {}
         // The host owns the output level.
         UiAction::SetMasterVolume(_) => {}
+        // No looper in the plugin (record in the host).
+        UiAction::Loop(_) => {}
     }
 }
