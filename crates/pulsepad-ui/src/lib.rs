@@ -489,6 +489,52 @@ mod tests {
         );
     }
 
+    fn popover_state() -> UiViewState {
+        let mut st = state(ControllerKind::DualSense);
+        st.audio_output_devices = vec!["Speakers".into(), "Headphones".into()];
+        st.current_output_device = Some("Speakers".into());
+        st.midi_outputs = vec!["Port A".into(), "Port B".into()];
+        st.current_midi_out = Some("Port A".into());
+        st.buffer_size = 128;
+        st
+    }
+
+    #[test]
+    fn audio_popover_dropdown_picks_a_device() {
+        let st = popover_state();
+        let mut d = drive::Driver::new(true, DEFAULT_WINDOW);
+        d.frame(&st, vec![]);
+        d.click(&st, "\u{2699} Audio/MIDI");
+        d.click(&st, "Headphones");
+        assert!(
+            d.actions
+                .contains(&UiAction::OpenAudioSettings(AudioSettingsChange {
+                    output_device: Some("Headphones".into()),
+                    ..Default::default()
+                })),
+            "{:?}",
+            d.actions
+        );
+    }
+
+    #[test]
+    fn audio_popover_dropdown_picks_a_midi_port() {
+        let st = popover_state();
+        let mut d = drive::Driver::new(true, DEFAULT_WINDOW);
+        d.frame(&st, vec![]);
+        d.click(&st, "\u{2699} Audio/MIDI");
+        d.click(&st, "Port B");
+        assert!(
+            d.actions
+                .contains(&UiAction::OpenAudioSettings(AudioSettingsChange {
+                    midi_out: Some("Port B".into()),
+                    ..Default::default()
+                })),
+            "{:?}",
+            d.actions
+        );
+    }
+
     #[test]
     fn panic_button_click_emits_panic_action() {
         // Find the PANIC button by scanning the header band for a click that yields Panic.
@@ -530,5 +576,95 @@ mod tests {
             found,
             "PANIC button should emit UiAction::Panic when clicked"
         );
+    }
+}
+
+/// Headless click-by-text driver for UI tests: finds widgets by the text they paint.
+#[cfg(test)]
+pub(crate) mod drive {
+    use super::*;
+    use egui::{epaint::Shape, Event, FullOutput, Modifiers, PointerButton, Pos2, RawInput};
+
+    pub struct Driver {
+        pub ctx: Context,
+        pub ui: PulsePadUi,
+        pub size: Vec2,
+        pub actions: Vec<UiAction>,
+        pub last: Option<FullOutput>,
+    }
+
+    fn texts(s: &Shape, out: &mut Vec<(String, Rect)>) {
+        match s {
+            Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
+            Shape::Text(t) => out.push((t.galley.text().to_string(), t.visual_bounding_rect())),
+            _ => {}
+        }
+    }
+
+    impl Driver {
+        pub fn new(standalone: bool, size: Vec2) -> Self {
+            Self {
+                ctx: Context::default(),
+                ui: PulsePadUi::new(standalone, rtrb::RingBuffer::<f32>::new(64).1),
+                size,
+                actions: Vec::new(),
+                last: None,
+            }
+        }
+
+        pub fn frame(&mut self, st: &UiViewState, events: Vec<Event>) {
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
+                events,
+                ..Default::default()
+            };
+            let (ui, actions) = (&mut self.ui, &mut self.actions);
+            #[allow(deprecated)]
+            let out = self.ctx.run(raw, |c| ui.show(c, st, actions));
+            self.last = Some(out);
+        }
+
+        /// All painted text in the last frame, with screen rects (later = drawn on top).
+        pub fn painted_text(&self) -> Vec<(String, Rect)> {
+            let mut v = Vec::new();
+            if let Some(o) = &self.last {
+                for c in &o.shapes {
+                    texts(&c.shape, &mut v);
+                }
+            }
+            v
+        }
+
+        /// Rect of the topmost painted text equal to `needle` (exact, trimmed).
+        pub fn find(&self, needle: &str) -> Option<Rect> {
+            self.painted_text()
+                .into_iter()
+                .rev()
+                .find(|(t, _)| t.trim() == needle)
+                .map(|(_, r)| r)
+        }
+
+        /// Move, press and release at `pos`, then settle one more frame.
+        pub fn click_at(&mut self, st: &UiViewState, pos: Pos2) {
+            let b = |pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            self.frame(st, vec![Event::PointerMoved(pos)]);
+            self.frame(st, vec![b(true)]);
+            self.frame(st, vec![b(false)]);
+            self.frame(st, vec![]);
+        }
+
+        /// Click the topmost text equal to `needle`; panics with the visible texts if absent.
+        pub fn click(&mut self, st: &UiViewState, needle: &str) {
+            let r = self.find(needle).unwrap_or_else(|| {
+                let all: Vec<String> = self.painted_text().into_iter().map(|t| t.0).collect();
+                panic!("no text {needle:?} on screen; saw {all:?}")
+            });
+            self.click_at(st, r.center());
+        }
     }
 }

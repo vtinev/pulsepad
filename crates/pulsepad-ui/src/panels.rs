@@ -453,60 +453,68 @@ fn stereo_meter(ui: &mut Ui, l: f32, r: f32) {
         .vline(x, rect.y_range(), Stroke::new(1.0, GRAPHITE));
 }
 
-fn audio_midi_popover(ui: &mut Ui, st: &UiViewState, out: &mut Vec<UiAction>) {
-    let btn = ui.button("\u{2699} Audio/MIDI");
-    egui::Popup::menu(&btn).show(|ui| {
-        ui.set_min_width(240.0);
-        caption(ui, "Output device");
-        let cur = st
-            .current_output_device
-            .clone()
-            .unwrap_or_else(|| "Default".into());
-        egui::ComboBox::from_id_salt("audio_dev")
-            .selected_text(cur)
-            .show_ui(ui, |ui| {
-                for d in &st.audio_output_devices {
-                    if ui
-                        .selectable_label(st.current_output_device.as_ref() == Some(d), d)
-                        .clicked()
-                    {
-                        out.push(UiAction::OpenAudioSettings(AudioSettingsChange {
-                            output_device: Some(d.clone()),
-                            ..Default::default()
-                        }));
-                    }
-                }
-            });
-        caption(ui, "Buffer size");
-        ui.horizontal(|ui| {
-            for b in [64u32, 128, 256, 512, 1024] {
-                if chip(ui, &b.to_string(), st.buffer_size == b).clicked() {
-                    out.push(UiAction::OpenAudioSettings(AudioSettingsChange {
-                        buffer_size: Some(b),
-                        ..Default::default()
-                    }));
+/// One selectable row per choice; returns the clicked one. Inline (not a nested `ComboBox`):
+/// egui keeps a single open popup, so a dropdown inside this popover would close it.
+fn choice_list<'a>(
+    ui: &mut Ui,
+    id: &str,
+    items: impl Iterator<Item = &'a str>,
+    current: &str,
+) -> Option<String> {
+    let mut picked = None;
+    egui::ScrollArea::vertical()
+        .id_salt(id)
+        .max_height(140.0)
+        .show(ui, |ui| {
+            for d in items {
+                if ui.selectable_label(current == d, d).clicked() {
+                    picked = Some(d.to_string());
                 }
             }
         });
-        caption(ui, "MIDI out");
-        let cur = st
-            .current_midi_out
-            .as_deref()
-            .unwrap_or(crate::state::NO_MIDI_LABEL);
-        egui::ComboBox::from_id_salt("midi_dev")
-            .selected_text(cur)
-            .show_ui(ui, |ui| {
-                let none = std::iter::once(crate::state::NO_MIDI_LABEL);
-                for d in none.chain(st.midi_outputs.iter().map(String::as_str)) {
-                    if ui.selectable_label(cur == d, d).clicked() {
+    picked
+}
+
+fn audio_midi_popover(ui: &mut Ui, st: &UiViewState, out: &mut Vec<UiAction>) {
+    let btn = ui.button("\u{2699} Audio/MIDI");
+    egui::Popup::menu(&btn)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            ui.set_min_width(240.0);
+            caption(ui, "Output device");
+            let cur = st.current_output_device.as_deref().unwrap_or("");
+            let devs = st.audio_output_devices.iter().map(String::as_str);
+            if let Some(d) = choice_list(ui, "audio_dev", devs, cur) {
+                out.push(UiAction::OpenAudioSettings(AudioSettingsChange {
+                    output_device: Some(d),
+                    ..Default::default()
+                }));
+            }
+            caption(ui, "Buffer size");
+            ui.horizontal(|ui| {
+                for b in [64u32, 128, 256, 512, 1024] {
+                    if chip(ui, &b.to_string(), st.buffer_size == b).clicked() {
                         out.push(UiAction::OpenAudioSettings(AudioSettingsChange {
-                            midi_out: Some(d.to_string()),
+                            buffer_size: Some(b),
                             ..Default::default()
                         }));
                     }
                 }
             });
-    });
+            caption(ui, "MIDI out");
+            let cur = st
+                .current_midi_out
+                .as_deref()
+                .unwrap_or(crate::state::NO_MIDI_LABEL);
+            let none = std::iter::once(crate::state::NO_MIDI_LABEL);
+            let ports = none.chain(st.midi_outputs.iter().map(String::as_str));
+            if let Some(d) = choice_list(ui, "midi_dev", ports, cur) {
+                out.push(UiAction::OpenAudioSettings(AudioSettingsChange {
+                    midi_out: Some(d),
+                    ..Default::default()
+                }));
+            }
+        });
 }
 
 /// Dismissible Linux udev banner; returns true if it should be shown this frame.
