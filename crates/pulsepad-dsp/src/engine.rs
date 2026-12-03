@@ -539,6 +539,7 @@ impl AudioEngine {
             reverb_wet: finite_or(p.fx.reverb_wet, 0.1) + 0.5 * mv(ModTarget::ReverbWet),
             reverb_size: (finite_or(p.fx.reverb_size, 0.5) + 0.5 * mv(ModTarget::ReverbSize))
                 .clamp(0.0, 1.0),
+            tape: (finite_or(p.fx.tape, 0.0) + mv(ModTarget::Tape)).clamp(0.0, 1.0),
             ..p.fx
         };
         let sampler_p = SamplerParams {
@@ -719,6 +720,45 @@ mod tests {
         o.l.iter()
             .chain(o.r.iter())
             .fold(0.0, |a, x| a.max(x.abs()))
+    }
+
+    /// Render `blocks` blocks of `p` with Cross held and L2 at `l2`; returns left samples.
+    fn render_l2(p: &Preset, l2: f32, blocks: usize) -> Vec<f32> {
+        let (mut e, _rx) = engine();
+        e.load_preset(p.clone());
+        let mut o = Out::new();
+        let mut s = snap();
+        s.set_button(ControlId::Cross, true);
+        s.l2 = l2;
+        let mut all = Vec::new();
+        for _ in 0..blocks {
+            block(&mut e, &s, &mut o);
+            all.extend_from_slice(&o.l);
+        }
+        all
+    }
+
+    fn with_slot(target: ModTarget, depth: f32) -> Preset {
+        let mut p = Preset::default();
+        p.mod_slots[0] = pulsepad_core::ModSlot {
+            enabled: true,
+            source: pulsepad_core::ModSource::L2,
+            target,
+            depth,
+        };
+        p
+    }
+
+    #[test]
+    fn engine_output_unchanged_when_tape_is_zero() {
+        let plain = render_l2(&Preset::default(), 1.0, 60);
+        assert_eq!(render_l2(&with_slot(ModTarget::Tape, 0.0), 1.0, 60), plain);
+    }
+
+    #[test]
+    fn tape_slot_changes_the_sound() {
+        let p = with_slot(ModTarget::Tape, 1.0);
+        assert_ne!(render_l2(&p, 1.0, 60), render_l2(&p, 0.0, 60));
     }
 
     #[test]

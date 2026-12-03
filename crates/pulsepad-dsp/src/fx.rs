@@ -225,6 +225,7 @@ struct Smoothed {
     delay_wet: f32,
     reverb_wet: f32,
     reverb_size: f32,
+    tape: f32,
 }
 
 pub struct MasterFx {
@@ -236,6 +237,7 @@ pub struct MasterFx {
     crush: [Crusher; 2],
     delay: [DelayLine; 2],
     reverb: [ReverbChannel; 2],
+    tape: crate::tape::Tape,
 }
 
 impl MasterFx {
@@ -256,6 +258,7 @@ impl MasterFx {
             crush: [Crusher::default(); 2],
             delay: [DelayLine::new(dl), DelayLine::new(dl)],
             reverb: [ReverbChannel::new(sr, 0), ReverbChannel::new(sr, 23)],
+            tape: crate::tape::Tape::new(sr),
         }
     }
 
@@ -265,6 +268,7 @@ impl MasterFx {
         self.crush = [Crusher::default(); 2];
         self.delay.iter_mut().for_each(DelayLine::clear);
         self.reverb.iter_mut().for_each(ReverbChannel::clear);
+        self.tape.reset();
     }
 
     pub fn process_stereo(
@@ -285,6 +289,7 @@ impl MasterFx {
         let dwet = finite_or(fx.delay_wet, 0.0).clamp(0.0, 1.0);
         let rwet = finite_or(fx.reverb_wet, 0.0).clamp(0.0, 1.0);
         let rsize = finite_or(fx.reverb_size, 0.5).clamp(0.0, 1.0);
+        let tape = finite_or(fx.tape, 0.0).clamp(0.0, 1.0);
 
         if !self.primed {
             self.sm = Smoothed {
@@ -295,6 +300,7 @@ impl MasterFx {
                 delay_wet: dwet,
                 reverb_wet: rwet,
                 reverb_size: rsize,
+                tape,
             };
             self.primed = true;
         }
@@ -307,6 +313,10 @@ impl MasterFx {
         s.delay_wet += a * (dwet - s.delay_wet);
         s.reverb_wet += a * (rwet - s.reverb_wet);
         s.reverb_size += a * (rsize - s.reverb_size);
+        s.tape += a * (tape - s.tape);
+        if s.tape < 1e-4 && tape == 0.0 {
+            s.tape = 0.0; // settle to exactly off: the tape stage then passes audio through
+        }
         let s = self.sm;
 
         let g = (PI * s.cutoff / self.sr).tan();
@@ -351,7 +361,8 @@ impl MasterFx {
         y[0] += rev[0] * 3.0 * s.reverb_wet;
         y[1] += rev[1] * 3.0 * s.reverb_wet;
 
-        (soft_limit(y[0]), soft_limit(y[1]))
+        let (tl, tr) = self.tape.process(y[0], y[1], s.tape);
+        (soft_limit(tl), soft_limit(tr))
     }
 }
 
