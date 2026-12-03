@@ -33,6 +33,11 @@ const DB_FLOOR: f32 = -120.0;
 /// Shortest audible mouse audition.
 const AUDITION_MIN_S: f32 = 0.05;
 
+/// Vibrato rate (Hz), depth at full modulation (cents) and pitch update interval (samples).
+const VIB_HZ: f32 = 5.5;
+const VIB_MAX_CENTS: f32 = 50.0;
+const VIB_STEP: usize = 32;
+
 /// Work handed to the audio thread (build everything off-thread first).
 pub enum EngineCommand {
     SwapPad {
@@ -124,6 +129,8 @@ pub struct AudioEngine {
     hit_env: f32,
     rms_env: f32,
     breath_phase: f32,
+    /// Vibrato LFO phase (radians).
+    vib_phase: f32,
     /// Pads held by mouse audition (bit per pad).
     audition: u8,
     /// Auditioned pads whose release waits for `audition_hold` to run out.
@@ -182,6 +189,7 @@ impl AudioEngine {
             hit_env: 0.0,
             rms_env: 0.0,
             breath_phase: 0.0,
+            vib_phase: 0.0,
             audition: 0,
             audition_up: 0,
             audition_hold: [0; PAD_COUNT],
@@ -569,11 +577,21 @@ impl AudioEngine {
             120.0
         };
         let stutter_loop_s = 60.0 / bpm / 4.0;
-        self.synth.set_pitch_ratio(2f32.powf(mv(ModTarget::Pitch)));
+        let bend = 2f32.powf(mv(ModTarget::Pitch));
+        self.synth.set_pitch_ratio(bend);
+        // Vibrato: up to +-VIB_MAX_CENTS at VIB_HZ, pitch updated every VIB_STEP samples.
+        let vib = mv(ModTarget::Vibrato).abs().min(1.0);
+        let vib_inc = TAU * VIB_HZ / self.sr;
 
         let (mut sum_sq, mut peak, mut lp_peak) = (0.0f32, 0.0f32, 0.0f32);
         if dsp_on {
             for i in 0..n {
+                if vib > 0.0 && i % VIB_STEP == 0 {
+                    let cents = VIB_MAX_CENTS * vib * self.vib_phase.sin();
+                    self.synth.set_pitch_ratio(bend * 2f32.powf(cents / 1200.0));
+                    let step = VIB_STEP.min(n - i) as f32;
+                    self.vib_phase = (self.vib_phase + vib_inc * step) % TAU;
+                }
                 let (sl, sr) = self.synth.next_stereo(&synth_p);
                 let (kl, kr) = self.sampler.next_stereo(&sampler_p);
                 let (mut l, mut r) = (
@@ -747,6 +765,67 @@ mod tests {
             depth,
         };
         p
+    }
+
+    /// A clean sine voice so pitch can be read from zero crossings.
+    fn sine_voice(target: ModTarget, depth: f32) -> Preset {
+        let mut p = with_slot(target, depth);
+        p.synth.wave_morph = 2.0;
+        p.synth.unison_detune_cents = 0.0;
+        p.synth.sub_level = 0.0;
+        p.filter.cutoff_hz = 18_000.0;
+        p.fx.delay_wet = 0.0;
+        p.fx.reverb_wet = 0.0;
+        p.pads[0].midi_note = 69;
+        p
+    }
+
+    /// Per-cycle frequency (Hz) from rising zero crossings.
+    fn cycle_freqs(x: &[f32]) -> Vec<f32> {
+        let mut cross = Vec::new();
+        for i in 1..x.len() {
+            if x[i - 1] < 0.0 && x[i] >= 0.0 {
+                cross.push(i as f32 - 1.0 + x[i - 1] / (x[i - 1] - x[i]));
+            }
+        }
+        cross.windows(2).map(|w| SR / (w[1] - w[0])).collect()
+    }
+
+    #[test]
+    fn vibrato_wobbles_synth_pitch_at_about_5_5_hz() {
+        let blocks = (2.2 * SR) as usize / BLOCK;
+        let x = render_l2(&sine_voice(ModTarget::Vibrato, 1.0), 1.0, blocks);
+        let f = cycle_freqs(&x[(0.2 * SR) as usize..]);
+        let mean = f.iter().sum::<f32>() / f.len() as f32;
+        let cents: Vec<f32> = f.iter().map(|v| 1200.0 * (v / mean).log2()).collect();
+        let sm: Vec<f32> = cents
+            .windows(3)
+            .map(|w| (w[0] + w[1] + w[2]) / 3.0)
+            .collect();
+        let peak = sm.iter().fold(0.0f32, |a, c| a.max(c.abs()));
+        assert!((40.0..=60.0).contains(&peak), "peak deviation {peak} cents");
+        let flips = sm
+            .windows(2)
+            .filter(|w| (w[0] < 0.0) != (w[1] < 0.0))
+            .count();
+        // 2 s at 5.5 Hz = 11 cycles = 22 sign changes.
+        assert!((18..=26).contains(&flips), "{flips} sign changes");
+        // Without vibrato the pitch is steady.
+        let y = render_l2(&sine_voice(ModTarget::Vibrato, 1.0), 0.0, blocks);
+        let g = cycle_freqs(&y[(0.2 * SR) as usize..]);
+        let (lo, hi) = g
+            .iter()
+            .fold((f32::MAX, f32::MIN), |a, &v| (a.0.min(v), a.1.max(v)));
+        assert!(1200.0 * (hi / lo).log2() < 5.0, "steady pitch {lo}..{hi}");
+    }
+
+    #[test]
+    fn zero_vibrato_is_bit_identical() {
+        let plain = render_l2(&Preset::default(), 1.0, 60);
+        assert_eq!(
+            render_l2(&with_slot(ModTarget::Vibrato, 0.0), 1.0, 60),
+            plain
+        );
     }
 
     #[test]
