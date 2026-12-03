@@ -586,6 +586,28 @@ mod tests {
     }
 
     #[test]
+    fn master_volume_slider_emits_action() {
+        let mut st = state(ControllerKind::DualSense);
+        st.master_volume = Some(1.0);
+        let mut d = drive::Driver::new(true, DEFAULT_WINDOW);
+        d.frame(&st, vec![]);
+        let r = d.find("VOL").expect("volume caption");
+        // The slider sits right of its caption; click a little into it.
+        d.click_at(&st, egui::pos2(r.right() + 20.0, r.center().y));
+        let v = d.actions.iter().find_map(|a| match a {
+            UiAction::SetMasterVolume(v) => Some(*v),
+            _ => None,
+        });
+        let v = v.unwrap_or_else(|| panic!("{:?}", d.actions));
+        assert!((0.0..=1.0).contains(&v), "{v}");
+        // Hidden without a value (the plugin): nothing to click.
+        st.master_volume = None;
+        let mut d = drive::Driver::new(false, DEFAULT_WINDOW);
+        d.frame(&st, vec![]);
+        assert!(d.find("VOL").is_none());
+    }
+
+    #[test]
     fn panic_button_click_emits_panic_action() {
         // Find the PANIC button by scanning the header band for a click that yields Panic.
         let st = state(ControllerKind::DualSense);

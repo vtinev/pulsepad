@@ -332,7 +332,7 @@ pub fn header(
     });
     ui.horizontal(|ui| {
         // Right-hand group first is not possible in a left-to-right row, so reserve its width.
-        const RIGHT_W: f32 = 330.0;
+        const RIGHT_W: f32 = 330.0 + 96.0;
         caption(ui, "Controller");
         let sel_text = st
             .controllers
@@ -403,6 +403,12 @@ pub fn header(
             ui.add_sized([62.0, 20.0], egui::Label::new(readout))
                 .on_hover_text("Mute button on the controller: app audio off, MIDI still plays");
             stereo_meter(ui, st.visual.peak_l, st.visual.peak_r);
+            if let Some(v) = st.master_volume {
+                if let Some(nv) = volume_slider(ui, v) {
+                    out.push(UiAction::SetMasterVolume(nv));
+                }
+                caption(ui, "Vol");
+            }
         });
     });
 }
@@ -513,6 +519,24 @@ fn choice_list<'a>(
             }
         });
     picked
+}
+
+/// Compact horizontal level control (`0..=1`); returns the new value while dragged.
+fn volume_slider(ui: &mut Ui, v: f32) -> Option<f32> {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(64.0, 12.0), Sense::click_and_drag());
+    hbar(
+        ui,
+        rect,
+        v.clamp(0.0, 1.0),
+        None,
+        if v > 0.0 { AMBER } else { GRAPHITE },
+    );
+    let resp = resp
+        .on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
+        .on_hover_text(format!("Master volume {:.0}%", v * 100.0));
+    let pos = resp.interact_pointer_pos()?;
+    (resp.dragged() || resp.clicked())
+        .then(|| ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0))
 }
 
 fn audio_midi_popover(ui: &mut Ui, st: &UiViewState, out: &mut Vec<UiAction>) {

@@ -89,6 +89,7 @@ pub struct HostApp {
     cmd_tx: Option<Producer<EngineCommand>>,
     telemetry_rx: Option<Consumer<EngineTelemetry>>,
     meters: Option<Arc<Meters>>,
+    gain: Option<Arc<crate::audio_host::OutputGain>>,
     sample_rate: u32,
     pending: VecDeque<EngineCommand>,
     presets: Vec<Preset>,
@@ -188,6 +189,7 @@ impl HostApp {
             cmd_tx: None,
             telemetry_rx: None,
             meters: None,
+            gain: None,
             sample_rate: crate::audio_host::PREFERRED_SAMPLE_RATE,
             pending: VecDeque::new(),
             presets,
@@ -364,6 +366,8 @@ impl HostApp {
                 self.cmd_tx = Some(h.cmd_tx);
                 self.telemetry_rx = Some(h.telemetry_rx);
                 self.meters = Some(h.meters);
+                h.gain.set(self.settings.master_volume);
+                self.gain = Some(h.gain);
                 self.worker.attach(h.feed);
                 // The new engine starts with the factory kit: drop in-flight loads and reload
                 // every user sample at the new rate.
@@ -379,6 +383,7 @@ impl HostApp {
                 self.cmd_tx = None;
                 self.telemetry_rx = None;
                 self.meters = None;
+                self.gain = None;
             }
         }
     }
@@ -493,6 +498,14 @@ impl HostApp {
             UiAction::OpenAudioSettings(change) => self.audio_settings(change),
             UiAction::AuditionPad { pad, down } => {
                 self.queue(EngineCommand::Audition { pad, down })
+            }
+            UiAction::SetMasterVolume(v) => {
+                self.settings.master_volume = v;
+                self.settings = std::mem::take(&mut self.settings).normalized();
+                if let Some(g) = &self.gain {
+                    g.set(self.settings.master_volume);
+                }
+                self.save_settings();
             }
         }
     }
@@ -743,6 +756,7 @@ impl HostApp {
         v.midi_outputs = self.midi_ports.clone();
         v.status.clone_from(&self.status);
         v.current_midi_out = self.current_midi.clone();
+        v.master_volume = Some(self.settings.master_volume);
         &self.view
     }
 }
@@ -1031,6 +1045,47 @@ mod tests {
         let _ = std::fs::remove_dir_all(&r.dir);
     }
 
+    #[test]
+    fn master_volume_scales_output_and_survives_restart() {
+        let fresh = |n: &str| {
+            let d = std::env::temp_dir().join(format!("pulsepad-test-{n}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&d);
+            d
+        };
+        let (da, db) = (fresh("vol-a"), fresh("vol-b"));
+        let mut a = rig_with(da.clone(), pressed(&[ControlId::Cross]), &["Fake A"]);
+        let mut b = rig_with(db.clone(), pressed(&[ControlId::Cross]), &["Fake A"]);
+        b.app.handle_action(UiAction::SetMasterVolume(0.5));
+        // Skip the first block: the gain ramps to its new value across it.
+        let skip = 128 * 2;
+        let check = |x: &[f32], y: &[f32]| {
+            assert!(
+                x[skip..].iter().any(|s| s.abs() > 1e-3),
+                "a held pad sounds"
+            );
+            for (p, q) in x[skip..].iter().zip(&y[skip..]) {
+                assert!((q - 0.5 * p).abs() < 1e-5, "{q} vs half of {p}");
+            }
+        };
+        check(&render_blocks(&a, 30), &render_blocks(&b, 30));
+        assert_eq!(b.app.tick().master_volume, Some(0.5));
+        // The gain survives an audio restart...
+        for r in [&mut a, &mut b] {
+            r.app
+                .handle_action(UiAction::OpenAudioSettings(AudioSettingsChange {
+                    buffer_size: Some(256),
+                    ..Default::default()
+                }));
+        }
+        check(&render_blocks(&a, 30), &render_blocks(&b, 30));
+        // ...and a new run of the app.
+        drop(b);
+        let mut b2 = rig_with(db.clone(), ControllerSnapshot::default(), &["Fake A"]);
+        assert_eq!(b2.app.tick().master_volume, Some(0.5));
+        let _ = std::fs::remove_dir_all(&da);
+        let _ = std::fs::remove_dir_all(&db);
+    }
+
     fn settings_in(dir: &std::path::Path) -> AppSettings {
         AppSettings::load(&dir.join("settings.ron"))
     }
@@ -1092,6 +1147,7 @@ mod tests {
             buffer_size: 512,
             midi_out: Some("Old Port".into()),
             preset_name: Some("No Such Preset".into()),
+            ..AppSettings::default()
         }
         .save(&dir.join("settings.ron"))
         .unwrap();

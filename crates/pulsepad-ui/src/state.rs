@@ -38,6 +38,8 @@ pub struct UiViewState {
     pub status: String,
     /// File stems of user WAVs loaded onto pads, `(pad, name)`; shown on the pad labels.
     pub pad_sample_names: Vec<(usize, String)>,
+    /// Output level `0..=1`; `None` hides the control (plugin: the host owns the level).
+    pub master_volume: Option<f32>,
 }
 
 /// Preset / control edits. One variant per editable value so a plugin bridge can map each to a param.
@@ -148,4 +150,6 @@ pub enum UiAction {
         pad: usize,
         down: bool,
     },
+    /// Standalone output level `0..=1`.
+    SetMasterVolume(f32),
 }

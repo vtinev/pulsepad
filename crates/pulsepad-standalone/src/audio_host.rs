@@ -239,9 +239,35 @@ impl Meters {
     }
 }
 
+/// Output level shared with the audio thread (an `f32` stored as bits).
+pub struct OutputGain(AtomicU32);
+
+impl Default for OutputGain {
+    fn default() -> Self {
+        Self(AtomicU32::new(1.0f32.to_bits()))
+    }
+}
+
+impl OutputGain {
+    /// Store `v` cleaned to `0..=1` (non-finite: 1).
+    pub fn set(&self, v: f32) {
+        let v = if v.is_finite() {
+            v.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        self.0.store(v.to_bits(), Ordering::Relaxed);
+    }
+    pub fn get(&self) -> f32 {
+        f32::from_bits(self.0.load(Ordering::Relaxed))
+    }
+}
+
 /// Non-audio-thread ends of an engine instance, owned by the app.
 pub struct EngineHandles {
     pub sample_rate: u32,
+    /// Master output level for this engine's stream.
+    pub gain: Arc<OutputGain>,
     pub cmd_tx: Producer<EngineCommand>,
     pub telemetry_rx: Consumer<EngineTelemetry>,
     pub meters: Arc<Meters>,
@@ -257,6 +283,9 @@ pub struct WorkerFeed {
 
 /// The real-time side: everything `render` touches is owned and pre-allocated.
 pub struct AudioCore {
+    gain: Arc<OutputGain>,
+    /// Gain reached at the end of the last block (ramp start for the next).
+    applied_gain: f32,
     engine: AudioEngine,
     client: HubClient,
     l: Vec<f32>,
@@ -290,7 +319,10 @@ pub fn build_engine(
     let (midi_tx, midi_rx) = RingBuffer::<MidiMsg>::new(MIDI_QUEUE_CAP);
     let (telemetry_tx, telemetry_rx) = RingBuffer::<EngineTelemetry>::new(TELEMETRY_QUEUE_CAP);
     let meters = Arc::new(Meters::default());
+    let gain = Arc::new(OutputGain::default());
     let core = AudioCore {
+        gain: gain.clone(),
+        applied_gain: 1.0,
         engine,
         client,
         l: vec![0.0; MAX_BLOCK],
@@ -302,6 +334,7 @@ pub fn build_engine(
     };
     let handles = EngineHandles {
         sample_rate,
+        gain,
         cmd_tx,
         telemetry_rx,
         meters,
@@ -335,7 +368,14 @@ impl AudioCore {
             }
             let _ = self.telemetry_tx.push(t);
             let (mut pl, mut pr) = (0.0f32, 0.0f32);
+            // Master level, ramped across the block from the last applied value.
+            let (g0, g1) = (self.applied_gain, self.gain.get());
+            self.applied_gain = g1;
+            let step = (g1 - g0) / n.max(1) as f32;
             for i in 0..n {
+                let g = g0 + step * (i + 1) as f32;
+                self.l[i] *= g;
+                self.r[i] *= g;
                 let l = if self.l[i].is_finite() {
                     self.l[i]
                 } else {

@@ -46,5 +46,7 @@ pub fn handle_action(shared: &Shared, w: &mut impl ParamWriter, action: UiAction
         }
         // No audio-settings popover in a plugin (the host owns audio/MIDI routing).
         UiAction::OpenAudioSettings(_) => {}
+        // The host owns the output level.
+        UiAction::SetMasterVolume(_) => {}
     }
 }

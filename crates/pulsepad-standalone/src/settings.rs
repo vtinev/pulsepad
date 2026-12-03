@@ -21,6 +21,8 @@ pub struct AppSettings {
     /// `None`: choose automatically; `Some("none")`: off.
     pub midi_out: Option<String>,
     pub preset_name: Option<String>,
+    /// Output level `0..=1` applied after everything else (1 = unchanged).
+    pub master_volume: f32,
 }
 
 impl Default for AppSettings {
@@ -30,6 +32,7 @@ impl Default for AppSettings {
             buffer_size: PREFERRED_BUFFER,
             midi_out: None,
             preset_name: None,
+            master_volume: 1.0,
         }
     }
 }
@@ -63,6 +66,11 @@ impl AppSettings {
             buffer_size: self.buffer_size.clamp(16, 4096),
             midi_out: clean_name(self.midi_out),
             preset_name: clean_name(self.preset_name),
+            master_volume: if self.master_volume.is_finite() {
+                self.master_volume.clamp(0.0, 1.0)
+            } else {
+                1.0
+            },
         }
     }
 
@@ -101,6 +109,7 @@ mod tests {
             buffer_size: 256,
             midi_out: Some(MIDI_OFF.into()),
             preset_name: Some("02 · Warm Lo-Fi Chords + Kit".into()),
+            master_volume: 0.8,
         };
         s.save(&path).unwrap();
         assert_eq!(AppSettings::load(&path), s);
@@ -152,6 +161,37 @@ mod tests {
         let s = AppSettings::load(&p);
         assert_eq!(s.output_device, None);
         assert_eq!(s.preset_name.unwrap().len(), MAX_NAME);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn master_volume_defaults_to_one_and_is_cleaned() {
+        let d = dir("vol");
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("v.ron");
+        for (raw, want) in [
+            ("", 1.0f32),
+            ("(master_volume: 7)", 1.0),
+            ("(master_volume: -1)", 0.0),
+        ] {
+            std::fs::write(&p, raw).unwrap();
+            assert_eq!(AppSettings::load(&p).master_volume, want, "{raw:?}");
+        }
+        let s = AppSettings {
+            master_volume: 0.5,
+            ..AppSettings::default()
+        };
+        s.save(&p).unwrap();
+        assert_eq!(AppSettings::load(&p).master_volume, 0.5);
+        assert_eq!(
+            AppSettings {
+                master_volume: f32::NAN,
+                ..AppSettings::default()
+            }
+            .normalized()
+            .master_volume,
+            1.0
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 
