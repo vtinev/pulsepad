@@ -709,7 +709,8 @@ impl HostApp {
         self.publish()
     }
 
-    /// App-level controller buttons, on press: L3 latch, R3 arpeggiator, PS next preset.
+    /// App-level controller buttons, on press: L3 latch, R3 arpeggiator, PS next preset
+    /// (previous with L1 held).
     /// (Mute and the touchpad click are handled by the engine.)
     fn controller_buttons(&mut self, snap: &pulsepad_core::ControllerSnapshot) {
         use pulsepad_core::ControlId;
@@ -728,7 +729,10 @@ impl HostApp {
             self.handle_action(UiAction::UpdateParam(ParamChange::ArpEnabled(on)));
         }
         if pressed(ControlId::Ps) && !self.presets.is_empty() {
-            let next = (self.preset_index + 1) % self.presets.len();
+            // PS steps forward; with L1 held it steps back.
+            let n = self.presets.len();
+            let step = if snap.button(ControlId::L1) { n - 1 } else { 1 };
+            let next = (self.preset_index + step) % n;
             self.handle_action(UiAction::SelectPreset(next));
         }
     }
@@ -1517,6 +1521,16 @@ mod tests {
             press(&mut r, ControlId::Ps);
         }
         assert_eq!(r.app.tick().preset_index, 0, "wraps around");
+        // L1 held + PS steps back (wrapping to the last preset); PS alone steps forward.
+        let mut back = pressed(&[ControlId::L1, ControlId::Ps]);
+        r.app.controller_buttons(&back);
+        back.set_button(ControlId::Ps, false);
+        r.app.controller_buttons(&back);
+        back.set_button(ControlId::L1, false);
+        r.app.controller_buttons(&back);
+        assert_eq!(r.app.tick().preset_index, n - 1, "L1 + PS: previous");
+        press(&mut r, ControlId::Ps);
+        assert_eq!(r.app.tick().preset_index, 0, "PS alone: next");
         // A disconnected controller presses nothing.
         let mut gone = pressed(&[ControlId::Ps]);
         gone.connected = false;

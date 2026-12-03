@@ -168,7 +168,7 @@ delay pair, L1 / R1 = octave down / up.
 | Options + Create (hold) | Panic: all notes off |
 | L3 | Latch on / off (standalone app) |
 | R3 | Arpeggiator on / off (standalone app) |
-| PS | Next preset (standalone app) |
+| PS | Next preset; L1 + PS: previous preset (standalone app) |
 
 ## Controller support
 

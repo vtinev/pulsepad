@@ -46,7 +46,7 @@ fn inspector_empty(ui: &mut Ui, local: &mut UiLocal) {
         rows.extend([
             ("L3", L3, "Latch on / off"),
             ("R3", R3, "Arpeggiator on / off"),
-            ("PS", Ps, "Next preset"),
+            ("PS", Ps, "Next · L1+PS: back"),
         ]);
     }
     for (name, ctl, what) in rows {
