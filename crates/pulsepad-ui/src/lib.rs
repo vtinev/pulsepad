@@ -544,7 +544,11 @@ mod tests {
         d.frame(&st, vec![]);
         d.click(&st, "Alpha");
         d.click(&st, "Gamma Long Name");
-        assert!(d.actions.contains(&UiAction::SelectPreset(2)), "{:?}", d.actions);
+        assert!(
+            d.actions.contains(&UiAction::SelectPreset(2)),
+            "{:?}",
+            d.actions
+        );
     }
 
     #[test]
