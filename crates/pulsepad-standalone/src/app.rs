@@ -12,9 +12,10 @@ use crate::settings::{AppSettings, MIDI_OFF};
 use crate::wav_loader::WavLoader;
 use crate::worker::{MidiStatus, WorkerHandle};
 use pulsepad_controller::{ControllerHub, HubClient};
-use pulsepad_core::{PadSampleRef, Preset, PAD_COUNT};
+use pulsepad_core::{KitKind, PadSampleRef, Preset, PAD_COUNT};
 use pulsepad_dsp::{
-    factory_presets, generate_factory_kit, EngineCommand, EngineTelemetry, PresetStore,
+    factory_presets, generate_factory_kit, generate_lofi_kit, EngineCommand, EngineTelemetry,
+    PresetStore,
 };
 use pulsepad_ui::{AudioSettingsChange, ControllerEntry, ParamChange, UiAction, UiViewState};
 use rtrb::{Consumer, Producer, RingBuffer};
@@ -107,11 +108,16 @@ pub struct HostApp {
     save_rx: Receiver<SaveDone>,
     /// Bumped on every preset selection: a save that finishes later only adds to the list.
     preset_gen: u64,
+    /// The drum kit the engine holds on its pads (it swaps kits on a preset load).
+    kit: KitKind,
     /// Controller buttons at the last tick (for L3 / R3 / PS presses).
     prev_buttons: u32,
     /// Every sample sent to the engine (pad, source file; empty for the factory sound).
     #[cfg(test)]
     swaps: Vec<(usize, PathBuf)>,
+    /// Names of the buffers sent to the engine, in order (pad, buffer name).
+    #[cfg(test)]
+    swap_names: Vec<(usize, String)>,
     audio_devices: Vec<String>,
     midi_ports: Vec<String>,
     current_midi: Option<String>,
@@ -204,9 +210,12 @@ impl HostApp {
             save_tx,
             save_rx,
             preset_gen: 0,
+            kit: KitKind::Classic,
             prev_buttons: 0,
             #[cfg(test)]
             swaps: Vec::new(),
+            #[cfg(test)]
+            swap_names: Vec::new(),
             audio_devices: Vec::new(),
             midi_ports: Vec::new(),
             current_midi: None,
@@ -223,6 +232,7 @@ impl HostApp {
         if let Err(e) = app.open_audio() {
             notes.push(format!("audio: {e}"));
         }
+        app.kit = app.preset.kit; // the engine was built with this preset's kit
         notes.extend(app.load_preset_samples());
         app.claim_focus();
         app.refresh_devices();
@@ -276,11 +286,15 @@ impl HostApp {
             Some(s) => self.loader.request(pad, s.path.clone(), self.sample_rate),
             None => {
                 let sr = self.sample_rate;
+                let kit = self.preset.kit;
                 self.loader.request_with(pad, PathBuf::new(), move || {
-                    generate_factory_kit(sr)
-                        .into_iter()
-                        .nth(pad)
-                        .ok_or_else(|| "no factory sample".to_string())
+                    match kit {
+                        KitKind::Classic => generate_factory_kit(sr),
+                        KitKind::LoFi => generate_lofi_kit(sr),
+                    }
+                    .into_iter()
+                    .nth(pad)
+                    .ok_or_else(|| "no factory sample".to_string())
                 });
             }
         }
@@ -291,6 +305,10 @@ impl HostApp {
     /// in flight from before are cancelled. Returns a note per sample whose file is gone.
     fn load_preset_samples(&mut self) -> Vec<String> {
         let mut notes = Vec::new();
+        // A kit change swapped every engine pad (user samples went to the spare kit): send
+        // each pad again, the saved sample or the new kit's sound.
+        let kit_changed = self.preset.kit != self.kit;
+        self.kit = self.preset.kit;
         for pad in 0..PAD_COUNT {
             self.loader.cancel(pad);
             let saved = self
@@ -317,7 +335,9 @@ impl HostApp {
                         }
                     },
                 );
-            if want.is_some() && want == self.pads[pad] {
+            if kit_changed {
+                self.request_pad(pad, want);
+            } else if want.is_some() && want == self.pads[pad] {
                 self.requested[pad] = want; // already playing
             } else if want.is_some() || self.pads[pad].is_some() || self.requested[pad].is_some() {
                 self.request_pad(pad, want);
@@ -639,7 +659,10 @@ impl HostApp {
                     if fits {
                         self.pads[pad] = self.requested[pad].clone();
                         #[cfg(test)]
-                        self.swaps.push((pad, done.path));
+                        {
+                            self.swaps.push((pad, done.path));
+                            self.swap_names.push((pad, buf.name.clone()));
+                        }
                         self.queue(EngineCommand::SwapPad { pad, buf });
                     }
                 }
@@ -1305,6 +1328,63 @@ mod tests {
             r.app.tick();
             r.app.loaded_pads() == vec![(2, path.clone())]
         });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_kit_change_restores_pads_from_the_new_kit() {
+        let dir = fresh("kit");
+        let lo = Preset {
+            name: "Lo".into(),
+            kit: pulsepad_core::KitKind::LoFi,
+            ..Preset::default()
+        };
+        PresetStore::save_preset(&lo, &dir.join("presets")).unwrap();
+        let kick = write_wav(&dir.join("in"), "kick", 0.05);
+        let mut r = rig_with(dir.clone(), ControllerSnapshot::default(), &["Fake A"]);
+        r.app.handle_action(UiAction::DropWav {
+            pad: 2,
+            path: kick.clone(),
+        });
+        wait_for("kick", || has_samples(&mut r));
+        let idx = |r: &mut Rig, n: &str| {
+            r.app
+                .tick()
+                .preset_names
+                .iter()
+                .position(|x| x == n)
+                .unwrap()
+        };
+        let lo_i = idx(&mut r, "Lo");
+        r.app.swap_names.clear();
+        r.app.handle_action(UiAction::SelectPreset(lo_i));
+        wait_for("lo-fi hat on pad 2", || {
+            r.app.tick();
+            r.app.swap_names.contains(&(2, "Closed Hat".to_string()))
+        });
+        assert!(r.app.loaded_pads().is_empty());
+
+        // A user sample on a lo-fi preset, then back to a classic preset: pad 2 gets the
+        // classic hat again, not the user sample left in the engine's spare kit.
+        r.app
+            .handle_action(UiAction::DropWav { pad: 2, path: kick });
+        wait_for("kick on lo-fi", || has_samples(&mut r));
+        r.app.swap_names.clear();
+        r.app.handle_action(UiAction::SelectPreset(0));
+        wait_for("classic hat on pad 2", || {
+            r.app.tick();
+            r.app.swap_names.contains(&(2, "Metallic Hat".to_string()))
+        });
+        // Back to the lo-fi preset: every pad is sent again, so the kick left in the spare
+        // kit cannot come back.
+        r.app.swap_names.clear();
+        r.app.handle_action(UiAction::SelectPreset(lo_i));
+        wait_for("all eight lo-fi pads", || {
+            r.app.tick();
+            r.app.swap_names.len() >= PAD_COUNT
+        });
+        let pad2: Vec<_> = r.app.swap_names.iter().filter(|(p, _)| *p == 2).collect();
+        assert_eq!(pad2, [&(2, "Closed Hat".to_string())]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -14,13 +14,13 @@ use crate::fx::MasterFx;
 use crate::performance::PadLatch;
 use crate::presets::factory_presets;
 use crate::router::{ControlRouter, MidiEvent, ARP_VELOCITY, PAD_BUTTONS};
-use crate::sampler::{generate_factory_kit, SampleBank, SampleBuffer};
+use crate::sampler::{generate_factory_kit, generate_lofi_kit, SampleBank, SampleBuffer};
 use crate::scale::{apply_curve, SmallNoteSet};
 use crate::stutter::Stutter;
 use crate::synth::PolySynth;
 use pulsepad_core::{
-    ControllerSnapshot, FilterParams, FxParams, HapticMode, ModTarget, OutputCommand, PadRole,
-    Preset, SamplerParams, SynthParams, PAD_COUNT,
+    ControllerSnapshot, FilterParams, FxParams, HapticMode, KitKind, ModTarget, OutputCommand,
+    PadRole, Preset, SamplerParams, SynthParams, PAD_COUNT,
 };
 use std::f32::consts::TAU;
 
@@ -116,6 +116,9 @@ pub struct AudioEngine {
     router: ControlRouter,
     synth: PolySynth,
     sampler: SampleBank,
+    /// The kit not in use; swapped with the bank's pads when a preset asks for it.
+    spare_kit: [SampleBuffer; PAD_COUNT],
+    active_kit: KitKind,
     fx: MasterFx,
     stutter: Stutter,
     fft_tx: rtrb::Producer<f32>,
@@ -173,8 +176,11 @@ impl AudioEngine {
         for (i, b) in generate_factory_kit(sr as u32).into_iter().enumerate() {
             sampler.swap_pad(i, b);
         }
+        let spare_kit = generate_lofi_kit(sr as u32);
         let first = factory_presets().into_iter().next().unwrap_or_default();
         let mut e = Self {
+            spare_kit,
+            active_kit: KitKind::Classic,
             sr,
             preset: Box::new(first),
             router: ControlRouter::new(),
@@ -280,6 +286,10 @@ impl AudioEngine {
         self.router.block_held_pads(self.last_buttons);
         self.synth.panic();
         self.sampler.silence();
+        if self.preset.kit != self.active_kit {
+            self.sampler.swap_kit(&mut self.spare_kit);
+            self.active_kit = self.preset.kit;
+        }
         self.stutter.reset();
         self.synth.set_pitch_ratio(1.0);
         self.silence_voices_state();
@@ -884,6 +894,53 @@ mod tests {
         assert!(delay_time_s(&fx, f32::NAN, 0.0).is_finite());
     }
 
+    fn kit_preset(kit: pulsepad_core::KitKind) -> Preset {
+        let mut p = Preset::default();
+        p.kit = kit;
+        p.pads[0].role = pulsepad_core::PadRole::Sampler;
+        p.fx.delay_wet = 0.0;
+        p.fx.reverb_wet = 0.0;
+        p
+    }
+
+    /// Hold Cross for 20 blocks (captured), then let go for 150 (~0.8 s) so the sample's
+    /// tail has ended: a preset load fades sounding voices and drops triggers for ~4 ms.
+    fn hit_cross(e: &mut AudioEngine) -> Vec<f32> {
+        let mut o = Out::new();
+        let mut s = snap();
+        let mut got = Vec::new();
+        s.set_button(ControlId::Cross, true);
+        for _ in 0..20 {
+            block(e, &s, &mut o);
+            got.extend_from_slice(&o.l);
+        }
+        s.set_button(ControlId::Cross, false);
+        for _ in 0..150 {
+            block(e, &s, &mut o);
+        }
+        got
+    }
+
+    #[test]
+    fn loading_a_lofi_preset_switches_the_kit_and_back() {
+        use pulsepad_core::KitKind;
+        let (mut e, _rx) = engine();
+        e.load_preset(kit_preset(KitKind::LoFi));
+        let lofi = hit_cross(&mut e);
+        e.load_preset(kit_preset(KitKind::Classic));
+        let classic = hit_cross(&mut e);
+        let (mut f, _rx2) = engine();
+        f.load_preset(kit_preset(KitKind::Classic));
+        let fresh = hit_cross(&mut f);
+        let diff = |a: &[f32], b: &[f32]| {
+            a.iter()
+                .zip(b)
+                .fold(0.0f32, |m, (x, y)| m.max((x - y).abs()))
+        };
+        assert!(diff(&lofi, &classic) > 0.05, "kits sound the same");
+        assert!(diff(&classic, &fresh) < 1e-3, "classic kit not restored");
+    }
+
     #[test]
     fn engine_output_unchanged_when_tape_is_zero() {
         let plain = render_l2(&Preset::default(), 1.0, 60);
@@ -1294,7 +1351,14 @@ mod tests {
             .cloned()
             .cycle()
             .take(14)
-            .map(Box::new)
+            .enumerate()
+            .map(|(i, mut p)| {
+                // Alternate kits so LoadPreset also swaps the whole sample kit.
+                if i % 2 == 1 {
+                    p.kit = pulsepad_core::KitKind::LoFi;
+                }
+                Box::new(p)
+            })
             .collect();
         let mut boxes = boxes.into_iter();
         let mut s = snap();

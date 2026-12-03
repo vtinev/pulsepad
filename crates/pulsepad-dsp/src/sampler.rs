@@ -334,6 +334,96 @@ fn sanitize_start(start: f32) -> f32 {
     }
 }
 
+/// One-pole low-pass state for dulled noise.
+struct Lp(f32, f32);
+impl Lp {
+    fn new(hz: f32, sr: f32) -> Self {
+        Lp(1.0 - (-TAU * hz / sr).exp(), 0.0)
+    }
+    fn tick(&mut self, x: f32) -> f32 {
+        self.1 += self.0 * (x - self.1);
+        self.1
+    }
+}
+
+/// Eight soft, dusty one-shots for lo-fi beats: rounded transients, low-passed noise and a
+/// slight pitch droop. Deterministic; CC0 by construction.
+pub fn generate_lofi_kit(sample_rate: u32) -> [SampleBuffer; PAD_COUNT] {
+    let sr = sample_rate.max(8_000);
+    let srf = sr as f32;
+    let gen = |secs: f32, f: &mut dyn FnMut(f32) -> f32| -> Vec<f32> {
+        (0..(secs * srf) as usize)
+            .map(|i| f(i as f32 / srf))
+            .collect()
+    };
+    // Rounded attack (~3 ms) instead of a hard click.
+    let soft = |t: f32| 1.0 - (-t * 330.0).exp();
+    let mut rng = Rng(0x5EED_1234);
+    // Dusty Kick: rounder, lower than the classic kick, with a little noise.
+    let (mut ph, mut lp) = (0.0f32, Lp::new(900.0, srf));
+    let kick = gen(0.45, &mut |t| {
+        ph += (48.0 + 70.0 * (-t * 22.0).exp()) / srf;
+        let body = (ph * TAU).sin() * (-t * 8.0).exp();
+        soft(t) * (body + lp.tick(rng.next()) * 0.08 * (-t * 30.0).exp())
+    });
+    // Soft Snare: dulled noise and a drooping body.
+    let (mut p, mut lp) = (0.0f32, Lp::new(3_200.0, srf));
+    let snare = gen(0.35, &mut |t| {
+        p += (200.0 - 30.0 * t) / srf;
+        let body = (p * TAU).sin() * (-t * 20.0).exp() * 0.5;
+        soft(t) * (body + lp.tick(rng.next()) * (-t * 14.0).exp() * 0.8)
+    });
+    // Closed Hat: noise low-passed well under the classic metallic hat.
+    let mut lp = Lp::new(4_500.0, srf);
+    let mut hp = 0.0f32;
+    let closed = gen(0.12, &mut |t| {
+        let x = lp.tick(rng.next());
+        let hi = x - hp;
+        hp += 0.15 * (x - hp);
+        soft(t) * hi * (-t * 45.0).exp()
+    });
+    // Open Hat: same colour, longer tail.
+    let mut lp = Lp::new(5_000.0, srf);
+    let mut hp2 = 0.0f32;
+    let open = gen(0.6, &mut |t| {
+        let x = lp.tick(rng.next());
+        let hi = x - hp2;
+        hp2 += 0.15 * (x - hp2);
+        soft(t) * hi * (-t * 6.0).exp()
+    });
+    // Rim: short wooden knock.
+    let mut rp = 0.0f32;
+    let rim = gen(0.12, &mut |t| {
+        rp += (820.0 - 120.0 * t) / srf;
+        soft(t) * (rp * TAU).sin() * (-t * 55.0).exp()
+    });
+    // Shaker: swelling, dulled noise.
+    let mut lp = Lp::new(6_000.0, srf);
+    let shaker = gen(0.22, &mut |t| {
+        let env = (t * 30.0).min(1.0) * (-t * 18.0).exp();
+        lp.tick(rng.next()) * env
+    });
+    // Low Tom: warm, drooping sine.
+    let mut tp = 0.0f32;
+    let tom = gen(0.5, &mut |t| {
+        tp += (85.0 + 40.0 * (-t * 12.0).exp()) / srf;
+        soft(t) * (tp * TAU).sin() * (-t * 7.0).exp()
+    });
+    // Vinyl Tick: a tiny crackle pop.
+    let mut lp = Lp::new(2_500.0, srf);
+    let tick = gen(0.05, &mut |t| lp.tick(rng.next()) * (-t * 160.0).exp());
+    [
+        finish(kick, sr, "Dusty Kick"),
+        finish(snare, sr, "Soft Snare"),
+        finish(closed, sr, "Closed Hat"),
+        finish(open, sr, "Open Hat"),
+        finish(rim, sr, "Rim"),
+        finish(shaker, sr, "Shaker"),
+        finish(tom, sr, "Low Tom"),
+        finish(tick, sr, "Vinyl Tick"),
+    ]
+}
+
 impl SampleBank {
     pub fn new(sample_rate: f32) -> Self {
         let sr = if sample_rate.is_finite() && sample_rate > 1000.0 {
@@ -369,6 +459,14 @@ impl SampleBank {
             v.active = false;
         }
         std::mem::replace(&mut self.pads[pad], buf)
+    }
+
+    /// Exchange all eight pads with `other` and stop every voice. No allocation.
+    pub fn swap_kit(&mut self, other: &mut [SampleBuffer; PAD_COUNT]) {
+        for v in self.voices.iter_mut() {
+            v.active = false;
+        }
+        std::mem::swap(&mut self.pads, other);
     }
 
     /// Ramp all playing voices to silence over ~4 ms (no click); triggers are ignored
@@ -489,6 +587,58 @@ mod tests {
     use super::*;
     use pulsepad_core::SamplerParams;
     use std::path::Path;
+
+    /// RMS frequency estimate (a spectral-centroid stand-in): rms(diff) / rms(x).
+    fn brightness(x: &[f32]) -> f32 {
+        let e: f32 = x.iter().map(|v| v * v).sum();
+        let d: f32 = x.windows(2).map(|w| (w[1] - w[0]).powi(2)).sum();
+        (d / e.max(1e-12)).sqrt()
+    }
+
+    #[test]
+    fn lofi_kit_is_eight_finite_soft_sounds() {
+        let kit = generate_lofi_kit(48_000);
+        let names: Vec<&str> = kit.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "Dusty Kick",
+                "Soft Snare",
+                "Closed Hat",
+                "Open Hat",
+                "Rim",
+                "Shaker",
+                "Low Tom",
+                "Vinyl Tick"
+            ]
+        );
+        for b in &kit {
+            assert!(b.frames() > 0, "{}", b.name);
+            assert!(b.frames() as f32 <= 1.5 * 48_000.0, "{}", b.name);
+            assert!(
+                b.data.iter().all(|v| v.is_finite() && v.abs() <= 1.0),
+                "{}",
+                b.name
+            );
+        }
+        let classic = generate_factory_kit(48_000);
+        assert!(brightness(&kit[2].data) < brightness(&classic[2].data));
+    }
+
+    #[test]
+    fn swap_kit_exchanges_all_pads_and_stops_voices() {
+        let mut bank = SampleBank::new(48_000.0);
+        for (i, b) in generate_factory_kit(48_000).into_iter().enumerate() {
+            bank.swap_pad(i, b);
+        }
+        bank.trigger(0, 1.0, 0.0);
+        assert!(bank.active_voices() > 0);
+        let mut other = generate_lofi_kit(48_000);
+        bank.swap_kit(&mut other);
+        assert_eq!(bank.active_voices(), 0);
+        assert_eq!(other[0].name, "Sub Kick");
+        assert_eq!(bank.pads[0].name, "Dusty Kick");
+    }
 
     fn write_test_wav(path: &Path, sr: u32, frames: usize, channels: u16) {
         let spec = hound::WavSpec {
