@@ -228,8 +228,7 @@ Every action is also a button in the loop strip, so the looper works with the mo
 - **Clean sum (design author's call).** Layers are recorded after the engine's limiter and can
   each peak near the ceiling, and `fx::soft_limit` is a waveshaper that distorts when pushed.
   So the looper sum goes through a gain-riding limiter (fast attack, smooth release; builder's
-  DSP) that turns the level down instead of distorting, with `fx::soft_limit` kept last as the
-  hard ceiling. With no layers playing the limiter must be transparent, so live playing sounds
+  DSP) that turns the level down instead of distorting, with a hard ceiling at `fx::LIMIT` kept last. With no layers playing the limiter must be transparent, so live playing sounds
   exactly as today. Export uses the same path.
 - **Latency (design author's call).** The player plays to what they hear, which is later than
   what the callback is producing. Each recorded layer is shifted earlier by the stream's
