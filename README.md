@@ -60,7 +60,43 @@ cargo build --release -p pulsepad-standalone
 Pick the audio output and buffer size in the audio-settings popover, and a MIDI output port
 to send the generated MIDI to other software. Drop a `.wav` onto a pad to replace its sample
 (files larger than 10 MB are rejected). User presets are stored under
-`<data dir>/pulsepad/presets` (`~/.local/share/pulsepad/presets` on Linux).
+`<data dir>/pulsepad/presets` (`~/.local/share/pulsepad/presets` on Linux). The master volume
+slider in the header sets the app's output level; it is remembered between runs.
+
+## Looper (standalone app)
+
+The standalone app records what you play into a four-layer loop. The plugin has no looper:
+record in your DAW instead.
+
+1. Set the tempo (default 80 BPM, 60–180) and beats per bar (default 4, 2–12) in the loop
+   strip under the header. Everything In Its Right Place is in 10.
+2. Press **Create**. One bar of metronome clicks counts in, then recording starts.
+3. Press **Create** again. The layer ends on the nearest bar line: just past it, the extra is
+   trimmed; just before it, recording runs on to it (at least one bar, at most 32 seconds).
+   The loop starts playing at once.
+4. Switch preset (PS) and press **Create** to add a layer. It starts recording at the next loop
+   start and stops by itself after one pass. Up to four layers.
+5. **Options** starts and stops playback. Hold **Options** to undo the newest layer (undoing
+   the first clears the loop); hold **Create** to clear everything. Options + Create together
+   is still panic and never touches the loop.
+
+The loop strip has a button for every action, so the looper also works with the mouse: record,
+play / stop, Undo, Clear, tempo, beats per bar, the metronome (**click**; never recorded),
+the four layers (click a playing layer to mute it), the bar position and **Export**. Tempo and
+beats per bar are locked while the loop has layers. While the loop clock runs, the
+arpeggiator, stutter and synced echo follow the loop tempo. Mute silences the loop too; it
+keeps its place.
+
+**Loop offset.** Recordings are shifted earlier by the output latency the audio driver
+reports. If layers still sound late or early against the click, open Audio/MIDI and adjust
+**Loop offset** (-100 to +100 ms; + moves new recordings earlier): record a few hits on the
+click, listen, and nudge until they land on it. It applies to layers recorded afterwards and
+is remembered with tempo and beats per bar. Changing audio settings clears the loop (the
+status line says so).
+
+**Export** writes one pass of the unmuted layers (no metronome) as a 24-bit stereo WAV,
+`loop-YYYYMMDD-HHMMSS.wav` (UTC), to `<Music>/PulsePad` (Documents if there is no Music
+folder). The status line shows the full path.
 
 ## Plugin (CLAP / VST3)
 
@@ -124,6 +160,7 @@ the (smoothed) value changes by at least one 7-bit step (pitch bend: 0.002):
 | Filter cutoff | CC 74 | Delay feedback | CC 18 |
 | Delay time | CC 19 | Sampler start / pitch | CC 20 / CC 21 |
 | Stutter | CC 22 | Reverb size | CC 23 |
+| Tape (wow, flutter, dulling) | CC 85 | Vibrato | CC 1 (mod wheel) |
 
 CC values are the modulation value clamped to 0..1, with these exceptions. Pan, filter cutoff
 and filter resonance map -1..1 to 0..127 and rest at 64. Volume rests at 100, so letting go of a
@@ -155,6 +192,9 @@ Melodic presets share one layout: R2 = louder and brighter, L2 = the
 preset's signature move, tilt = brightness and pan (with a dead zone around level), shake =
 stutter, right stick = pitch bend / vibrato, left stick = delay / reverb amount, touchpad = a
 delay pair, L1 / R1 = octave down / up.
+The FX bay's **Tape** slider (and the L2 move in the lo-fi presets) adds wow, flutter, hiss
+and a darker top end; **Vibrato** is a pitch wobble of up to half a semitone, on the right stick
+in the melodic presets.
 
 ## Controller buttons
 
@@ -166,6 +206,8 @@ delay pair, L1 / R1 = octave down / up.
 | Touchpad press (hold) | Stutter at full depth |
 | Mute | App audio off / on; MIDI keeps playing and the button lights while off |
 | Options + Create (hold) | Panic: all notes off |
+| Create | Looper: count in and record, close the layer, add a layer; hold: clear (standalone app) |
+| Options | Looper: play / stop; hold: undo the newest layer (standalone app) |
 | L3 | Latch on / off (standalone app) |
 | R3 | Arpeggiator on / off (standalone app) |
 | PS | Next preset; L1 + PS: previous preset (standalone app) |
@@ -200,6 +242,7 @@ delay pair, L1 / R1 = octave down / up.
   automation is applied with a few milliseconds of jitter and offline bounces with automation
   are not sample-repeatable.
 * WAVs of 2 MB or more are not embedded in plugin state; moving them breaks restore (see above).
+* The looper is standalone-only, holds at most 32 seconds, and is cleared by any audio restart.
 
 ## License
 
