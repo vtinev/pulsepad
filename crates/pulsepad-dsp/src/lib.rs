@@ -7,6 +7,7 @@ pub mod presets;
 pub mod router;
 pub mod scale;
 pub mod stutter;
+pub mod sum_limiter;
 pub mod tape;
 
 pub use engine::*;
@@ -15,6 +16,7 @@ pub use looper::*;
 pub use presets::*;
 pub use router::*;
 pub use scale::*;
+pub use sum_limiter::*;
 pub mod sampler;
 pub mod synth;
 pub mod wav_loader;
