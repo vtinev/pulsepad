@@ -270,6 +270,69 @@ fn ds_arm(c: Pos2, dx: f32, dy: f32) -> Shape {
     )
 }
 
+/// Point on a cubic Bézier in millimetres.
+fn cubic_mm(p: [(f32, f32); 4], t: f32) -> (f32, f32) {
+    let u = 1.0 - t;
+    let w = [u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t];
+    (
+        (0..4).map(|i| w[i] * p[i].0).sum(),
+        (0..4).map(|i| w[i] * p[i].1).sum(),
+    )
+}
+
+/// Top edge of the left shoulder (the first two shell curves), sampled from x = -36 mm
+/// outwards to x = -68 mm. Must match the first two curves in `dualsense_layout`.
+fn ds_shoulder_edge() -> Vec<(f32, f32)> {
+    let curves = [
+        [(0.0, 1.0), (-20.0, 1.0), (-38.0, 0.0), (-48.0, -1.0)],
+        [(-48.0, -1.0), (-60.0, -2.5), (-72.0, 0.0), (-76.0, 10.0)],
+    ];
+    let mut v = Vec::new();
+    for c in curves {
+        for i in 0..=40 {
+            let p = cubic_mm(c, i as f32 / 40.0);
+            if (-68.0..=-36.0).contains(&p.0)
+                && v.last().is_none_or(|q: &(f32, f32)| q.0 - p.0 >= 3.0)
+            {
+                v.push(p);
+            }
+        }
+    }
+    v
+}
+
+/// DualSense L1 / R1 bumpers (slim bands on the shoulder line) and L2 / R2 triggers (rounded,
+/// rising behind the bumpers), seen from the front. Right side mirrors the left.
+fn ds_shoulders() -> [(ControlId, Shape); 4] {
+    let edge = ds_shoulder_edge();
+    // Bumper: bottom on the shell (inner to outer), top 4.5 mm higher (outer to inner).
+    let mut l1: Vec<(f32, f32)> = edge.clone();
+    l1.extend(edge.iter().rev().map(|&(x, y)| (x, y - 4.5)));
+    // Trigger: bottom on the bumper top between x = -42 and -64, rounded top up to -17.5 mm.
+    let mut l2: Vec<(f32, f32)> = edge
+        .iter()
+        .filter(|p| (-64.0..=-42.0).contains(&p.0))
+        .map(|&(x, y)| (x, y - 4.5))
+        .collect();
+    l2.extend([
+        (-65.0, -9.0),
+        (-63.5, -14.0),
+        (-60.0, -16.8),
+        (-54.0, -17.5),
+        (-48.0, -16.8),
+        (-44.0, -14.5),
+        (-42.0, -9.0),
+    ]);
+    let left = |v: &[(f32, f32)]| v.iter().map(|&(x, y)| mm(x, y)).collect::<Vec<_>>();
+    let right = |v: &[(f32, f32)]| v.iter().map(|&(x, y)| mm(-x, y)).collect::<Vec<_>>();
+    [
+        (ControlId::L1, Shape::Poly(left(&l1))),
+        (ControlId::R1, Shape::Poly(right(&l1))),
+        (ControlId::L2, Shape::Poly(left(&l2))),
+        (ControlId::R2, Shape::Poly(right(&l2))),
+    ]
+}
+
 fn dualsense_layout(ds4: bool) -> Layout {
     // Left half, from the top centre around the left grip to the bottom centre (mm).
     let left = [
@@ -368,16 +431,7 @@ fn dualsense_layout(ds4: bool) -> Layout {
     controls.push((ControlId::Create, Shape::Poly(create)));
     controls.push((ControlId::Options, Shape::Poly(options)));
     controls.push((ControlId::Touch1X, Shape::Poly(tp.clone())));
-    let band = |x0: f32, x1: f32, y0: f32, y1: f32| Shape::Rect {
-        min: mm(x0, y0),
-        max: mm(x1, y1),
-    };
-    controls.extend([
-        (ControlId::L1, band(-66.0, -38.0, -6.0, 0.5)),
-        (ControlId::R1, band(38.0, 66.0, -6.0, 0.5)),
-        (ControlId::L2, band(-64.0, -40.0, -17.0, -8.0)),
-        (ControlId::R2, band(40.0, 64.0, -17.0, -8.0)),
-    ]);
+    controls.extend(ds_shoulders());
     // Light bar strips along both touchpad sides (one strip on top for the DualShock 4).
     let slit = |s: f32| [mm(s * (tw + 2.5), ty + 4.0), mm(s * (bw + 2.5), by - 2.0)];
     Layout {
@@ -680,6 +734,23 @@ fn poly_line(ui: &Ui, r: Rect, pts: &[Pos2], stroke: Stroke, closed: bool) {
 }
 
 /// Fill a cached triangulation of `pts` (normalized) in one mesh.
+/// The part of closed polygon `pts` with y >= `y` (one Sutherland-Hodgman pass).
+fn clip_below(pts: &[Pos2], y: f32) -> Vec<Pos2> {
+    let mut out = Vec::with_capacity(pts.len() + 2);
+    for i in 0..pts.len() {
+        let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);
+        let (ina, inb) = (a.y >= y, b.y >= y);
+        if ina {
+            out.push(a);
+        }
+        if ina != inb {
+            let t = (y - a.y) / (b.y - a.y);
+            out.push(Pos2::new(a.x + (b.x - a.x) * t, y));
+        }
+    }
+    out
+}
+
 fn fill_tris(ui: &Ui, r: Rect, pts: &[Pos2], tris: &[[u32; 3]], col: Color32) {
     if tris.is_empty() {
         return;
@@ -919,6 +990,32 @@ pub fn paint_blueprint(
                         FontId::monospace(7.5),
                         if active { AMBER_BRIGHT } else { TEXT_DIM },
                     );
+                } else if matches!(
+                    id,
+                    ControlId::L1 | ControlId::R1 | ControlId::L2 | ControlId::R2
+                ) {
+                    // Curved shoulders are not convex: fill by triangles, outline separately.
+                    let base = if matches!(id, ControlId::L2 | ControlId::R2) {
+                        // Triggers fill from the bottom by press depth.
+                        let (top, bot) = pts
+                            .iter()
+                            .fold((f32::MAX, f32::MIN), |a, p| (a.0.min(p.y), a.1.max(p.y)));
+                        let part = clip_below(pts, bot - (bot - top) * lvl);
+                        fill_tris(
+                            ui,
+                            r,
+                            &part,
+                            &triangulate(&part),
+                            amber_alpha(0.14 + 0.45 * lvl),
+                        );
+                        None
+                    } else {
+                        Some(fill)
+                    };
+                    if let Some(col) = base.filter(|_| active) {
+                        fill_tris(ui, r, pts, &triangulate(pts), col);
+                    }
+                    poly_line(ui, r, pts, stroke, true);
                 } else {
                     let v: Vec<Pos2> = pts.iter().map(|&p| to_px(r, p)).collect();
                     ui.painter().add(EShape::convex_polygon(v, fill, stroke));
@@ -1088,6 +1185,47 @@ mod tests {
         assert_eq!(ds(0.0, 18.0), Some(ControlId::Touch1X));
         assert_eq!(ds(-39.5, 9.5), Some(ControlId::Create));
         assert_eq!(ds(39.5, 9.5), Some(ControlId::Options));
+    }
+
+    #[test]
+    fn dualsense_shoulders_are_curved_and_attached() {
+        let lay = layout(ControllerKind::DualSense);
+        let poly = |id: ControlId| -> Vec<Pos2> {
+            match &lay.controls.iter().find(|(c, _)| *c == id).unwrap().1 {
+                Shape::Poly(p) => p.clone(),
+                other => panic!("{id:?} is {other:?}, want a polygon"),
+            }
+        };
+        let to_mm = |p: &Pos2| ((p.x * 520.0 - 260.0) / 2.0, (p.y * 250.0 - 36.0) / 2.0);
+        let (l1, r1, l2, r2) = (
+            poly(ControlId::L1),
+            poly(ControlId::R1),
+            poly(ControlId::L2),
+            poly(ControlId::R2),
+        );
+        for p in [&l1, &l2] {
+            assert!(p.len() >= 8, "{} points", p.len());
+        }
+        for (l, r) in [(&l1, &r1), (&l2, &r2)] {
+            assert_eq!(l.len(), r.len());
+            for (a, b) in l.iter().zip(r.iter()) {
+                assert!((a.x - (1.0 - b.x)).abs() < 1e-3 && (a.y - b.y).abs() < 1e-3);
+            }
+        }
+        // L1's lowest point sits on the shell outline.
+        let low = l1
+            .iter()
+            .map(to_mm)
+            .fold((0.0, f32::MIN), |a, p| if p.1 > a.1 { p } else { a });
+        let gap = lay
+            .shell
+            .iter()
+            .map(to_mm)
+            .map(|q| ((q.0 - low.0).powi(2) + (q.1 - low.1).powi(2)).sqrt())
+            .fold(f32::MAX, f32::min);
+        assert!(gap <= 1.5, "L1 floats {gap} mm off the shell");
+        let top = |p: &[Pos2]| p.iter().map(|q| q.y).fold(f32::MAX, f32::min);
+        assert!(top(&l2) < top(&l1), "L2 rises behind L1");
     }
 
     #[test]
