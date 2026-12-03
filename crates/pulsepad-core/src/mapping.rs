@@ -165,6 +165,10 @@ pub enum ModTarget {
     Pan,
     Stutter,
     ReverbSize,
+    /// Lo-fi tape character (wobble, hiss, dull top) added to `FxParams::tape`.
+    Tape,
+    /// Synth pitch wobble depth (about 5.5 Hz, up to ±50 cents).
+    Vibrato,
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -178,6 +182,13 @@ pub struct ModSlot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mod_target_order_is_stable() {
+        assert_eq!(ModTarget::ReverbSize as usize, 15);
+        assert_eq!(ModTarget::Tape as usize, 16);
+        assert_eq!(ModTarget::Vibrato as usize, 17);
+    }
 
     fn near(a: f32, b: f32) -> bool {
         (a - b).abs() < 1e-5

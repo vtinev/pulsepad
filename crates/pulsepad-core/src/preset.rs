@@ -114,6 +114,51 @@ pub struct FxParams {
     pub reverb_wet: f32,
     /// Room size `0..=1`; comb feedback is `0.70 + 0.28 * size` (0.5 = the original room).
     pub reverb_size: f32,
+    /// Tape character `0..=1` (0 = off).
+    pub tape: f32,
+    /// Delay time follows the tempo when not `Off` (then `delay_time_s` is ignored).
+    #[serde(deserialize_with = "lenient")]
+    pub delay_sync: DelaySync,
+}
+
+/// Delay time as a note length at the current tempo.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DelaySync {
+    #[default]
+    Off,
+    Quarter,
+    Eighth,
+    DottedEighth,
+}
+
+impl DelaySync {
+    /// Length in beats (`None` when off).
+    pub fn beats(self) -> Option<f32> {
+        match self {
+            DelaySync::Off => None,
+            DelaySync::Quarter => Some(1.0),
+            DelaySync::Eighth => Some(0.5),
+            DelaySync::DottedEighth => Some(0.75),
+        }
+    }
+}
+
+/// Which built-in drum kit the sampler pads start with.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum KitKind {
+    #[default]
+    Classic,
+    LoFi,
+}
+
+/// A value the file names but this version does not know becomes the default instead of
+/// failing the whole preset.
+fn lenient<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(T::deserialize(d).unwrap_or_default())
 }
 impl Default for FxParams {
     fn default() -> Self {
@@ -125,6 +170,8 @@ impl Default for FxParams {
             delay_wet: 0.1,
             reverb_wet: 0.1,
             reverb_size: 0.5,
+            tape: 0.0,
+            delay_sync: DelaySync::Off,
         }
     }
 }
@@ -219,6 +266,8 @@ pub struct Preset {
     pub arp: ArpParams,
     /// Dropped WAVs kept with this preset, by content hash (standalone sample library).
     pub pad_samples: Vec<PadSampleRef>,
+    #[serde(deserialize_with = "lenient")]
+    pub kit: KitKind,
 }
 
 /// A pad's sample in the user's sample library: `<library>/<sha256>.wav`.
@@ -349,6 +398,7 @@ impl Preset {
         self.output_gain = sanitize_output_gain(self.output_gain);
         let unit = |x: f32, nan: f32, lo: f32| if x.is_finite() { x.clamp(lo, 1.0) } else { nan };
         self.fx.reverb_size = unit(self.fx.reverb_size, 0.5, 0.0);
+        self.fx.tape = unit(self.fx.tape, 0.0, 0.0);
         self.sampler.punch = unit(self.sampler.punch, 0.0, 0.0);
         self.sampler.balance = unit(self.sampler.balance, 0.0, -1.0);
         // Keep the last entry per control, in order of those last entries.
@@ -416,6 +466,7 @@ impl Default for Preset {
             lightbar_breathe: false,
             output_gain: 1.0,
             pad_samples: Vec::new(),
+            kit: KitKind::Classic,
             control_shapes: Vec::new(),
             latch: false,
             arp: ArpParams::default(),
@@ -426,6 +477,49 @@ impl Default for Preset {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_preset_files_load_with_new_fields_off() {
+        let p: Preset = ron::from_str(r#"(name: "Old", fx: (delay_wet: 0.2))"#).unwrap();
+        let p = p.normalized();
+        assert_eq!(p.fx.tape, 0.0);
+        assert_eq!(p.fx.delay_sync, DelaySync::Off);
+        assert_eq!(p.kit, KitKind::Classic);
+        assert_eq!(p.fx.delay_wet, 0.2);
+    }
+
+    #[test]
+    fn new_fields_are_cleaned() {
+        let load = |fx: &str, kit: &str| -> Preset {
+            ron::from_str::<Preset>(&format!(
+                r#"(name: "N", fx: ({fx}), kit: {kit}, mod_slots: [(enabled: true, source: L2, target: Pan, depth: 0.5)])"#
+            ))
+            .unwrap_or_else(|e| panic!("{fx} / {kit}: {e}"))
+            .normalized()
+        };
+        assert_eq!(load("tape: 9.0", "LoFi").fx.tape, 1.0);
+        assert_eq!(load("tape: -2.0", "LoFi").fx.tape, 0.0);
+        let p = load("tape: 0.5, delay_sync: Bogus", "Bogus");
+        assert_eq!(p.fx.tape, 0.5);
+        assert_eq!(p.fx.delay_sync, DelaySync::Off);
+        assert_eq!(p.kit, KitKind::Classic);
+        assert_eq!(p.name, "N");
+        assert_eq!(p.mod_slots[0].target, crate::ModTarget::Pan);
+        let nan = Preset {
+            fx: FxParams {
+                tape: f32::NAN,
+                ..FxParams::default()
+            },
+            ..Preset::default()
+        };
+        assert_eq!(nan.normalized().fx.tape, 0.0);
+        assert_eq!(
+            load("delay_sync: DottedEighth", "LoFi").fx.delay_sync,
+            DelaySync::DottedEighth
+        );
+        assert_eq!(DelaySync::DottedEighth.beats(), Some(0.75));
+        assert_eq!(DelaySync::Off.beats(), None);
+    }
     use crate::controller::{ControlId, ControllerSnapshot};
 
     #[test]

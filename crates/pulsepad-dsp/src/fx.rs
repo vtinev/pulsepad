@@ -506,6 +506,8 @@ mod tests {
             delay_wet: f32::NAN,
             reverb_wet: f32::INFINITY,
             reverb_size: f32::NAN,
+            tape: f32::NAN,
+            ..FxParams::default()
         };
         for i in 0..5000 {
             let x = [f32::NAN, f32::INFINITY, 1.0, f32::NEG_INFINITY][i % 4];
@@ -543,6 +545,7 @@ mod tests {
                 delay_wet: 1.0,
                 reverb_wet: 1.0,
                 reverb_size: [0.0, 1.0, 5.0, f32::NAN][i % 4],
+                ..FxParams::default()
             };
             let (l, r) = fx.process_stereo(n * 30.0, n * -30.0, &filter, &p);
             assert!(l.is_finite() && r.is_finite() && l.abs() <= 0.97 && r.abs() <= 0.97);

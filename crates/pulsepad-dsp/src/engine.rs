@@ -539,6 +539,7 @@ impl AudioEngine {
             reverb_wet: finite_or(p.fx.reverb_wet, 0.1) + 0.5 * mv(ModTarget::ReverbWet),
             reverb_size: (finite_or(p.fx.reverb_size, 0.5) + 0.5 * mv(ModTarget::ReverbSize))
                 .clamp(0.0, 1.0),
+            ..p.fx
         };
         let sampler_p = SamplerParams {
             sample_path: None,

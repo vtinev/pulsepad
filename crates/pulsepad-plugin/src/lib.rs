@@ -333,6 +333,25 @@ mod tests {
     }
 
     #[test]
+    fn tape_is_a_host_param_and_vibrato_a_mod_target() {
+        use pulsepad_ui::ParamChange as C;
+        let a = PulsePadParams::default();
+        assert!(a.param_map().iter().any(|(id, _, _)| id == "tape"));
+        let mut w = DirectWriter;
+        assert!(a.write_change(&mut w, &C::Tape(0.4)));
+        assert!(a.write_change(
+            &mut w,
+            &C::ModTarget {
+                slot: 2,
+                target: ModTarget::Vibrato
+            }
+        ));
+        let p = a.effective_preset();
+        assert!((p.fx.tape - 0.4).abs() < 1e-3);
+        assert_eq!(p.mod_slots[2].target, ModTarget::Vibrato);
+    }
+
+    #[test]
     fn reverb_size_punch_and_balance_are_host_params() {
         use pulsepad_ui::ParamChange as C;
         let a = PulsePadParams::default();
@@ -1000,6 +1019,8 @@ mod tests {
                 T::Pan => 13,
                 T::Stutter => 14,
                 T::ReverbSize => 15,
+                T::Tape => 16,
+                T::Vibrato => 17,
             }
         }
         for (i, s) in params::MOD_SOURCES.iter().enumerate() {
@@ -1009,6 +1030,6 @@ mod tests {
             assert_eq!(tgt(*t), i);
         }
         assert_eq!(params::MOD_SOURCES.len(), 15);
-        assert_eq!(params::MOD_TARGETS.len(), 16);
+        assert_eq!(params::MOD_TARGETS.len(), 18);
     }
 }

@@ -60,6 +60,7 @@ pub fn apply_param(p: &mut Preset, change: &ParamChange) -> bool {
         C::DelayWet(v) => p.fx.delay_wet = clamp(*v, 0.0, 1.0),
         C::ReverbWet(v) => p.fx.reverb_wet = clamp(*v, 0.0, 1.0),
         C::ReverbSize(v) => p.fx.reverb_size = clamp(*v, 0.0, 1.0),
+        C::Tape(v) => p.fx.tape = clamp(*v, 0.0, 1.0),
         C::Haptics(h) => p.haptics = *h,
         C::ModEnabled { slot, enabled } => match p.mod_slots.get_mut(*slot) {
             Some(s) if *slot < MOD_SLOT_COUNT => s.enabled = *enabled,

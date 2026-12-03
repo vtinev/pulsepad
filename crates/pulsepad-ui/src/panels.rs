@@ -226,7 +226,7 @@ const SOURCES: [ModSource; 15] = [
     ModSource::Touch2X,
     ModSource::Touch2Y,
 ];
-const TARGETS: [ModTarget; 16] = [
+const TARGETS: [ModTarget; 18] = [
     ModTarget::None,
     ModTarget::Pitch,
     ModTarget::Volume,
@@ -243,6 +243,8 @@ const TARGETS: [ModTarget; 16] = [
     ModTarget::Pan,
     ModTarget::Stutter,
     ModTarget::ReverbSize,
+    ModTarget::Tape,
+    ModTarget::Vibrato,
 ];
 const CURVES: [(CurveKind, &str); 5] = [
     (CurveKind::Linear, "Linear"),
@@ -1327,7 +1329,12 @@ pub fn rack(ui: &mut Ui, st: &UiViewState, out: &mut Vec<UiAction>) -> Vec<(Rect
             );
         }));
         reports.push(bay(&mut cols[3], 3, |ui| {
-            module_header(ui, "04 \u{00B7} FX + Haptics");
+            module_header_with(ui, "04 \u{00B7} FX + Haptics", |ui| {
+                if let Some(h) = pick(ui, "haptic", p.haptics, &HAPTICS) {
+                    out.push(UiAction::UpdateParam(ParamChange::Haptics(h)));
+                }
+                caption(ui, "Haptic");
+            });
             let x = &p.fx;
             param_grid(
                 ui,
@@ -1381,14 +1388,9 @@ pub fn rack(ui: &mut Ui, st: &UiViewState, out: &mut Vec<UiAction>) -> Vec<(Rect
                         2,
                         ParamChange::ReverbSize,
                     ),
+                    ("Tape", x.tape, (0.0, 1.0), "", 2, ParamChange::Tape),
                 ],
             );
-            ui.horizontal(|ui| {
-                caption(ui, "Haptic");
-                if let Some(h) = pick(ui, "haptic", p.haptics, &HAPTICS) {
-                    out.push(UiAction::UpdateParam(ParamChange::Haptics(h)));
-                }
-            });
         }));
     }
     reports

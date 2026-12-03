@@ -76,6 +76,7 @@ pub enum ParamChange {
     DelayWet(f32),
     ReverbWet(f32),
     ReverbSize(f32),
+    Tape(f32),
     Haptics(HapticMode),
     ModEnabled {
         slot: usize,

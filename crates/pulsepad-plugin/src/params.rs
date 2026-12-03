@@ -129,7 +129,7 @@ pub const MOD_SOURCES: [ModSource; 15] = [
     ModSource::Touch2Y,
 ];
 
-pub const MOD_TARGETS: [ModTarget; 16] = [
+pub const MOD_TARGETS: [ModTarget; 18] = [
     ModTarget::None,
     ModTarget::Pitch,
     ModTarget::Volume,
@@ -146,6 +146,8 @@ pub const MOD_TARGETS: [ModTarget; 16] = [
     ModTarget::Pan,
     ModTarget::Stutter,
     ModTarget::ReverbSize,
+    ModTarget::Tape,
+    ModTarget::Vibrato,
 ];
 
 #[derive(Enum, Debug, Copy, Clone, PartialEq, Eq)]
@@ -418,6 +420,8 @@ pub struct PulsePadParams {
     pub reverb_wet: FloatParam,
     #[id = "rev_size"]
     pub reverb_size: FloatParam,
+    #[id = "tape"]
+    pub tape: FloatParam,
 
     /// 16 fixed slots (`mod_en_1`, `mod_depth_1`, ... via the `mod` group).
     #[nested(array, group = "Mod")]
@@ -489,6 +493,7 @@ impl PulsePadParams {
             delay_wet: unit_pct(float("Delay Mix", fx.delay_wet, 0.0, 1.0)),
             reverb_wet: unit_pct(float("Reverb Mix", fx.reverb_wet, 0.0, 1.0)),
             reverb_size: unit_pct(float("Reverb Size", fx.reverb_size, 0.0, 1.0)),
+            tape: unit_pct(float("Tape", fx.tape, 0.0, 1.0)),
             mod_slots: std::array::from_fn(|i| {
                 ModSlotParams::new(i, p.mod_slots.get(i).copied().unwrap_or_default())
             }),
@@ -525,6 +530,7 @@ impl PulsePadParams {
         p.fx.delay_wet = self.delay_wet.value();
         p.fx.reverb_wet = self.reverb_wet.value();
         p.fx.reverb_size = self.reverb_size.value();
+        p.fx.tape = self.tape.value();
         p.mod_slots.resize(MOD_SLOT_COUNT, Default::default());
         for (slot, m) in p.mod_slots.iter_mut().zip(self.mod_slots.iter()) {
             slot.enabled = m.enable.value();
@@ -585,6 +591,7 @@ impl PulsePadParams {
         w.float(&self.delay_wet, p.fx.delay_wet);
         w.float(&self.reverb_wet, p.fx.reverb_wet);
         w.float(&self.reverb_size, p.fx.reverb_size);
+        w.float(&self.tape, p.fx.tape);
         for (i, m) in self.mod_slots.iter().enumerate() {
             let s = p.mod_slots.get(i).copied().unwrap_or_default();
             w.boolean(&m.enable, s.enabled);
@@ -623,6 +630,7 @@ impl PulsePadParams {
             C::DelayWet(v) => w.float(&self.delay_wet, *v),
             C::ReverbWet(v) => w.float(&self.reverb_wet, *v),
             C::ReverbSize(v) => w.float(&self.reverb_size, *v),
+            C::Tape(v) => w.float(&self.tape, *v),
             C::Haptics(h) => w.enumerated(&self.haptics, (*h).into()),
             C::ModEnabled { slot, enabled } => match self.mod_slots.get(*slot) {
                 Some(m) => w.boolean(&m.enable, *enabled),
