@@ -10,7 +10,7 @@ use std::f32::consts::PI;
 /// -0.3 dBFS ceiling.
 pub const LIMIT: f32 = 0.966;
 const KNEE: f32 = 0.8;
-const MAX_DELAY_S: f32 = 1.9;
+pub const MAX_DELAY_S: f32 = 1.9;
 const MAX_FEEDBACK: f32 = 0.95;
 const SMOOTH_TAU_S: f32 = 0.005;
 

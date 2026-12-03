@@ -33,6 +33,23 @@ const DB_FLOOR: f32 = -120.0;
 /// Shortest audible mouse audition.
 const AUDITION_MIN_S: f32 = 0.05;
 
+/// Delay time in seconds: a note length at `bpm` when synced (then `dt_mod` is ignored),
+/// otherwise the preset's time scaled by `2^dt_mod`. Synced times are kept under the line's
+/// maximum.
+pub fn delay_time_s(fx: &FxParams, bpm: f32, dt_mod: f32) -> f32 {
+    match fx.delay_sync.beats() {
+        Some(b) => {
+            let bpm = if bpm.is_finite() && bpm > 0.0 {
+                bpm
+            } else {
+                120.0
+            };
+            (60.0 / bpm * b).min(crate::fx::MAX_DELAY_S)
+        }
+        None => finite_or(fx.delay_time_s, 0.3) * 2f32.powf(dt_mod),
+    }
+}
+
 /// Vibrato rate (Hz), depth at full modulation (cents) and pitch update interval (samples).
 const VIB_HZ: f32 = 5.5;
 const VIB_MAX_CENTS: f32 = 50.0;
@@ -537,10 +554,16 @@ impl AudioEngine {
             slope_24db: p.filter.slope_24db,
         };
         let crush = mv(ModTarget::Bitcrush).max(0.0);
+        let bpm = self.router.tempo(p.arp.normalized().bpm);
+        let bpm = if bpm.is_finite() {
+            bpm.clamp(20.0, 999.0)
+        } else {
+            120.0
+        };
         let fx_p = FxParams {
             bitcrush_bits: finite_or(p.fx.bitcrush_bits, 16.0) - 12.0 * crush,
             bitcrush_rate: finite_or(p.fx.bitcrush_rate, 1.0) * (1.0 - 0.9 * crush),
-            delay_time_s: finite_or(p.fx.delay_time_s, 0.3) * 2f32.powf(mv(ModTarget::DelayTime)),
+            delay_time_s: delay_time_s(&p.fx, bpm, mv(ModTarget::DelayTime)),
             delay_feedback: finite_or(p.fx.delay_feedback, 0.3)
                 + 0.5 * mv(ModTarget::DelayFeedback),
             delay_wet: finite_or(p.fx.delay_wet, 0.1) + 0.5 * mv(ModTarget::DelayWet),
@@ -570,12 +593,6 @@ impl AudioEngine {
             0.0
         };
         let stutter_amount = mv(ModTarget::Stutter).max(touch_click);
-        let bpm = self.router.tempo(p.arp.normalized().bpm);
-        let bpm = if bpm.is_finite() {
-            bpm.clamp(20.0, 999.0)
-        } else {
-            120.0
-        };
         let stutter_loop_s = 60.0 / bpm / 4.0;
         let bend = 2f32.powf(mv(ModTarget::Pitch));
         self.synth.set_pitch_ratio(bend);
@@ -697,7 +714,7 @@ impl AudioEngine {
 mod tests {
     use super::*;
     use crate::{factory_presets, MidiEvent};
-    use pulsepad_core::{ControlId, ControllerSnapshot, Preset};
+    use pulsepad_core::{ControlId, ControllerSnapshot, DelaySync, Preset};
 
     const SR: f32 = 48_000.0;
     const BLOCK: usize = 256;
@@ -826,6 +843,45 @@ mod tests {
             render_l2(&with_slot(ModTarget::Vibrato, 0.0), 1.0, 60),
             plain
         );
+    }
+
+    #[test]
+    fn synced_delay_follows_tempo() {
+        let fx = |sync| FxParams {
+            delay_sync: sync,
+            delay_time_s: 0.35,
+            ..FxParams::default()
+        };
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-4;
+        assert!(near(delay_time_s(&fx(DelaySync::Eighth), 120.0, 0.0), 0.25));
+        assert!(near(
+            delay_time_s(&fx(DelaySync::DottedEighth), 80.0, 0.0),
+            0.5625
+        ));
+        assert!(near(delay_time_s(&fx(DelaySync::Quarter), 100.0, 0.0), 0.6));
+        // Synced: the DelayTime mod target is ignored.
+        assert!(near(delay_time_s(&fx(DelaySync::Eighth), 120.0, 1.0), 0.25));
+    }
+
+    #[test]
+    fn unsynced_delay_is_unchanged() {
+        let fx = FxParams {
+            delay_time_s: 0.35,
+            ..FxParams::default()
+        };
+        assert_eq!(delay_time_s(&fx, 120.0, 0.0), 0.35);
+        assert_eq!(delay_time_s(&fx, 120.0, 1.0), 0.35 * 2.0);
+    }
+
+    #[test]
+    fn synced_delay_time_is_clamped() {
+        let fx = FxParams {
+            delay_sync: DelaySync::Quarter,
+            ..FxParams::default()
+        };
+        let t = delay_time_s(&fx, 20.0, 0.0);
+        assert!(t <= crate::fx::MAX_DELAY_S && t > 0.0, "{t}");
+        assert!(delay_time_s(&fx, f32::NAN, 0.0).is_finite());
     }
 
     #[test]
