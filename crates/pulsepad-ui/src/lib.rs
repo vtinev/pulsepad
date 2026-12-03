@@ -536,6 +536,18 @@ mod tests {
     }
 
     #[test]
+    fn preset_list_selects_a_preset() {
+        let mut st = state(ControllerKind::DualSense);
+        st.preset_names = vec!["Alpha".into(), "Beta".into(), "Gamma Long Name".into()];
+        st.preset.name = "Alpha".into();
+        let mut d = drive::Driver::new(true, DEFAULT_WINDOW);
+        d.frame(&st, vec![]);
+        d.click(&st, "Alpha");
+        d.click(&st, "Gamma Long Name");
+        assert!(d.actions.contains(&UiAction::SelectPreset(2)), "{:?}", d.actions);
+    }
+
+    #[test]
     fn panic_button_click_emits_panic_action() {
         // Find the PANIC button by scanning the header band for a click that yields Panic.
         let st = state(ControllerKind::DualSense);

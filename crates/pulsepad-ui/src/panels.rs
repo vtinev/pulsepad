@@ -280,7 +280,22 @@ pub fn header(
         if ui.small_button("\u{25C0}").clicked() && n > 0 {
             out.push(UiAction::SelectPreset((st.preset_index + n - 1) % n));
         }
-        display_box(ui, &st.preset.name, 190.0);
+        let name = preset_box(ui, &st.preset.name);
+        egui::Popup::menu(&name)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                ui.set_min_width(220.0);
+                egui::ScrollArea::vertical()
+                    .max_height(320.0)
+                    .show(ui, |ui| {
+                        for (i, p) in st.preset_names.iter().enumerate() {
+                            if ui.selectable_label(i == st.preset_index, p).clicked() {
+                                out.push(UiAction::SelectPreset(i));
+                                ui.close();
+                            }
+                        }
+                    });
+            });
         if ui.small_button("\u{25B6}").clicked() && n > 0 {
             out.push(UiAction::SelectPreset((st.preset_index + 1) % n));
         }
@@ -402,21 +417,46 @@ fn group_gap(ui: &mut Ui) {
 }
 
 /// Inset readout box (preset name): amber text on the darkest surface.
-fn display_box(ui: &mut Ui, text: &str, w: f32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 20.0), Sense::hover());
+/// `text` cut to fit `max_w` (as measured by `measure`), ending in "…" when cut.
+pub(crate) fn elide(text: &str, max_w: f32, measure: impl Fn(&str) -> f32) -> String {
+    if measure(text) <= max_w {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    for n in (0..chars.len()).rev() {
+        let s: String = chars[..n].iter().collect::<String>().trim_end().to_string() + "…";
+        if measure(&s) <= max_w {
+            return s;
+        }
+    }
+    String::new()
+}
+
+/// Preset name: grows to fit (140..=320 pt), one line, "…" when cut. Click opens the list.
+fn preset_box(ui: &mut Ui, text: &str) -> egui::Response {
+    let font = egui::FontId::monospace(11.0);
+    let measure = |s: &str| {
+        ui.painter()
+            .layout_no_wrap(s.to_string(), font.clone(), AMBER_BRIGHT)
+            .size()
+            .x
+    };
+    let w = (measure(text) + 12.0).clamp(140.0, 320.0);
+    let shown = elide(text, w - 12.0, measure);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 20.0), Sense::click());
     let p = ui.painter();
     p.rect_filled(rect, CornerRadius::same(2), CANVAS);
-    p.rect_stroke(rect, CornerRadius::same(2), hairline(), StrokeKind::Inside);
-    let galley = ui.painter().layout(
-        text.to_string(),
-        egui::FontId::monospace(11.0),
-        AMBER_BRIGHT,
-        w - 12.0,
-    );
+    let stroke = if resp.hovered() {
+        Stroke::new(1.0, LABEL)
+    } else {
+        hairline()
+    };
+    p.rect_stroke(rect, CornerRadius::same(2), stroke, StrokeKind::Inside);
+    let galley = p.layout_no_wrap(shown, font, AMBER_BRIGHT);
     let pos = Pos2::new(rect.left() + 6.0, rect.center().y - galley.size().y * 0.5);
-    ui.painter()
-        .with_clip_rect(rect.shrink(2.0))
-        .galley(pos, galley, AMBER_BRIGHT);
+    p.galley(pos, galley, AMBER_BRIGHT);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(text)
 }
 
 /// Single-line label cut to `w` points (hover shows the full text).
@@ -1366,6 +1406,16 @@ fn bay(ui: &mut Ui, id: usize, add: impl FnOnce(&mut Ui)) -> (Rect, Vec2) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn elide_keeps_short_names_and_cuts_long_ones() {
+        let m = |s: &str| s.chars().count() as f32 * 7.0;
+        assert_eq!(elide("Lead", 100.0, m), "Lead");
+        let long = elide("01 · Obsidian Reese + Foley", 100.0, m);
+        assert!(long.ends_with('…'), "{long}");
+        assert!(m(&long) <= 100.0, "{long}");
+        assert_eq!(elide("", 100.0, m), "");
+    }
 
     fn slots_with(active: &[usize]) -> Vec<ModSlot> {
         let mut v = vec![ModSlot::default(); MOD_SLOT_COUNT];
