@@ -6,6 +6,14 @@ CLAP / VST3 plugin. Pads, sticks, triggers, gyro and touchpad are mapped to note
 bend and a 16-slot modulation matrix (every mod target has a fixed MIDI CC, see "MIDI output");
 the DualSense lightbar, rumble and adaptive triggers answer back.
 
+![PulsePad standalone app: header, loop strip, controller drawing, pad bank, spectrum, inspector and the synth / filter / sampler / FX rack](docs/images/pulsepad.png)
+
+The window, top to bottom: the header (preset, scale, controller, MIDI out, level meter, panic,
+audio settings), the loop strip, then the live controller in the middle. On the left are the
+trigger meters, the gyro horizon and the pad bank; on the right, the input inspector and the
+mod matrix; below, the spectrum and the four-module rack. Every control on the drawing is
+labelled with what it does in the current preset, and turns amber while you use it.
+
 Workspace layout:
 
 | Crate | Purpose |
@@ -29,7 +37,7 @@ pkg-config libhidapi-dev libasound2-dev libudev-dev libx11-dev libxcb1-dev \
 libxcursor-dev libgl1-mesa-dev libwayland-dev libxkbcommon-dev
 ```
 
-macOS and Windows need no extra system packages, but have not been built by the author.
+Windows and macOS need no extra system packages. macOS has not been built by the author.
 
 Cargo features: every OS-facing piece is optional so the logic can be built and tested without
 system libraries. `pulsepad-standalone` has `gui`, `audio`, `midi`, `hid`, `gilrs`;
@@ -60,13 +68,24 @@ cargo build --release -p pulsepad-standalone
 Pick the audio output and buffer size in the audio-settings popover, and a MIDI output port
 to send the generated MIDI to other software. Drop a `.wav` onto a pad to replace its sample
 (files larger than 10 MB are rejected). User presets are stored under
-`<data dir>/pulsepad/presets` (`~/.local/share/pulsepad/presets` on Linux). The master volume
-slider in the header sets the app's output level; it is remembered between runs.
+`<data dir>/pulsepad/presets` (`~/.local/share/pulsepad/presets` on Linux); dropped WAVs are
+copied to `<data dir>/pulsepad/samples`, so a saved preset keeps its samples even if the
+original file is moved. The master volume slider in the header sets the app's output level;
+it is remembered between runs.
+
+The layout fits windows down to 960 x 600:
+
+<img src="docs/images/pulsepad-960x600.png" alt="PulsePad at 960 x 600" width="640">
 
 ## Looper (standalone app)
 
 The standalone app records what you play into a four-layer loop. The plugin has no looper:
 record in your DAW instead.
+
+![Loop strip: record, play / stop, Undo, Clear, tempo, beats per bar, metronome, four layers, bar position, Export](docs/images/loop-strip.png)
+
+Layer squares: amber is playing, red is recording (or armed for the next pass), grey is muted,
+dark is empty.
 
 1. Set the tempo (default 80 BPM, 60–180) and beats per bar (default 4, 2–12) in the loop
    strip under the header. Everything In Its Right Place is in 10.
@@ -139,9 +158,6 @@ Plugin behaviour:
   restores without the original file. Larger WAVs (or ones over the total) are stored as path
   plus content hash; if the file moved or changed, the editor shows a "missing WAV" status and
   that pad keeps the factory sample.
-* Output events actually generated today: notes, the CCs / pitch bend below, and CC123 (all
-  notes off) on panic. Channel pressure and CLAP note expressions are supported by the output
-  encoders but nothing in the router produces them yet.
 * Several instances share one controller. The instance whose editor you last clicked holds
   "output focus" and is the only one that drives the controller's lightbar / rumble / triggers.
 * The editor window defaults to 1120 x 700.
@@ -198,6 +214,8 @@ in the melodic presets.
 
 ## Controller buttons
 
+![Controller drawing with preset 01's labels: triggers, sticks, touchpad, tilt and shake, with the pressed controls in amber](docs/images/controller.png)
+
 | Button | Action |
 | --- | --- |
 | ✕ ○ □ △, D-pad | The eight pads (click or hold them on the drawing to play them too) |
@@ -221,19 +239,13 @@ in the melodic presets.
 
 ## Known limitations
 
-* The default-feature backends (`hidapi`, `gilrs`, `cpal`, `midir`, `eframe` window) were only
-  type-checked (or unit-tested against fakes), never run on real hardware, and the plugin was
-  not tested in any DAW. Expect first-run issues.
-* On the development machine (no system dev headers) the `hid` feature could not be compiled
-  at all, and the plugin bundle was produced with `--no-default-features --features gui`.
+* The standalone app has been played on Windows with a DualSense. The plugin has not been
+  tested in any DAW.
+* On the Linux development machine (no system dev headers) the `hid` feature could not be
+  compiled, and the plugin bundle was produced with `--no-default-features --features gui`.
 * Bundling and loading on macOS and Windows is untested; macOS bundles are unsigned.
-* Per-control curve / deadzone / smoothing edits and the quantize-latch toggle in the UI are
-  not backed by preset data yet and have no effect on sound.
-* Clicking a pad in the UI (audition) is not wired to the engine.
-* Not implemented: arpeggiator (preset 05 and play mode 2 are placeholders), reverb size,
-  transient punch and synth / sampler balance parameters, 14-bit CCs. Preset 04's stutter is
-  approximated. CLAP note-expression output exists in the encoder but nothing generates it.
-* Standalone user presets do not save dropped WAVs (pads revert to the factory kit on restart).
+* Not produced: 14-bit CCs, channel pressure and CLAP note expressions (the output encoders
+  support the last two, but nothing generates them).
 * Dropping a WAV into the plugin editor on Linux / X11 is unverified (it depends on baseview /
   nice-plug-egui forwarding the dropped files).
 * If hidapi cannot initialise, DualSense raw HID is disabled (message on stderr) and only the
