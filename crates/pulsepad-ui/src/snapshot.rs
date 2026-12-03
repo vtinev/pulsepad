@@ -231,6 +231,22 @@ fn live_state(kind: ControllerKind) -> UiViewState {
             };
         }
     }
+    st.looper = Some(crate::state::LoopView {
+        transport: crate::state::LoopTransport::Playing,
+        layers: [
+            crate::state::LoopLayer::Playing,
+            crate::state::LoopLayer::Playing,
+            crate::state::LoopLayer::Recording,
+            crate::state::LoopLayer::Empty,
+        ],
+        bpm: 82.0,
+        beats_per_bar: 4,
+        metronome: true,
+        bars: 2,
+        beat_pos: 5.3,
+        offset_ms: 0.0,
+        exporting: false,
+    });
     st
 }
 

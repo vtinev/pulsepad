@@ -47,6 +47,8 @@ fn inspector_empty(ui: &mut Ui, local: &mut UiLocal) {
             ("L3", L3, "Latch on / off"),
             ("R3", R3, "Arpeggiator on / off"),
             ("PS", Ps, "Next · L1+PS: back"),
+            ("CREATE", Create, "Loop · hold: clear"),
+            ("OPTIONS", Options, "Play/stop · hold: undo"),
         ]);
     }
     for (name, ctl, what) in rows {
@@ -89,6 +91,8 @@ pub fn button_role(ctl: ControlId, standalone: bool) -> Option<&'static str> {
         Ps => app_only("Press: next preset"),
         Mute => "Press: app audio on / off (MIDI keeps playing; the button lights while off)",
         TouchClick | Touch1X | Touch1Y => "Press and hold the touchpad: stutter at full depth",
+        Create if standalone => "Loop: record · hold: clear (with Options: panic)",
+        Options if standalone => "Loop: play / stop · hold: undo (with Create: panic)",
         Options | Create => "Hold Options + Create: panic (all notes off)",
         _ => return None,
     })
@@ -567,6 +571,24 @@ fn audio_midi_popover(ui: &mut Ui, st: &UiViewState, out: &mut Vec<UiAction>) {
                     }
                 }
             });
+            if let Some(lv) = &st.looper {
+                caption(ui, "Loop offset");
+                let mut ms = lv.offset_ms;
+                let r = ui
+                    .add(
+                        egui::DragValue::new(&mut ms)
+                            .range(-100.0..=100.0)
+                            .speed(0.5)
+                            .fixed_decimals(0)
+                            .suffix(" ms"),
+                    )
+                    .on_hover_text(
+                        "Moves recordings earlier (+) or later (-) if loops sound late or early",
+                    );
+                if r.changed() {
+                    out.push(UiAction::Loop(crate::state::LoopAction::SetOffsetMs(ms)));
+                }
+            }
             caption(ui, "MIDI out");
             let cur = st
                 .current_midi_out
@@ -671,7 +693,7 @@ pub fn left_wing(ui: &mut Ui, local: &mut UiLocal, st: &UiViewState, out: &mut V
             ui.add_space(8.0);
             module_header(ui, "6-Axis IMU");
             let (rect, _) =
-                ui.allocate_exact_size(Vec2::new(ui.available_width(), 56.0), Sense::hover());
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), 40.0), Sense::hover());
             paint_horizon(ui, rect, &st.snapshot.imu);
             ui.horizontal(|ui| {
                 let shake = st.snapshot.imu.shake.clamp(0.0, 1.0);

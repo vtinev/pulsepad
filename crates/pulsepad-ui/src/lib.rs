@@ -3,6 +3,7 @@
 pub mod blueprint;
 pub mod bridge;
 pub mod labels;
+pub mod loop_strip;
 pub mod panels;
 #[cfg(test)]
 mod snapshot;
@@ -44,6 +45,8 @@ pub struct LayoutReport {
     pub labels: Vec<Rect>,
     /// Bounding box of the controller body on screen.
     pub shell: Rect,
+    /// The looper strip under the header (standalone with a looper only).
+    pub loop_strip: Option<Rect>,
 }
 
 impl Default for LayoutReport {
@@ -61,6 +64,7 @@ impl Default for LayoutReport {
             spectrum: z,
             labels: Vec::new(),
             shell: z,
+            loop_strip: None,
         }
     }
 }
@@ -136,6 +140,15 @@ impl PulsePadUi {
             })
             .response
             .rect;
+        if let Some(lv) = &state.looper {
+            rep.loop_strip = Some(
+                Panel::top("loop")
+                    .frame(module_frame(false).inner_margin(egui::Margin::symmetric(8, 2)))
+                    .show_inside(ui, |ui| loop_strip::loop_strip(ui, lv, actions))
+                    .response
+                    .rect,
+            );
+        }
         if panels::status_line_visible(&mut self.local, &state.status, std::time::Instant::now()) {
             Panel::top("status")
                 .frame(module_frame(false))
@@ -575,6 +588,152 @@ mod tests {
         );
     }
 
+    fn loop_state(layers: [LoopLayer; 4], transport: LoopTransport) -> UiViewState {
+        let mut st = state(ControllerKind::DualSense);
+        st.looper = Some(LoopView {
+            transport,
+            layers,
+            bpm: 90.0,
+            beats_per_bar: 4,
+            metronome: true,
+            bars: 1,
+            beat_pos: 1.5,
+            offset_ms: 0.0,
+            exporting: false,
+        });
+        st
+    }
+
+    fn loop_actions(d: &drive::Driver) -> Vec<LoopAction> {
+        d.actions
+            .iter()
+            .filter_map(|a| match a {
+                UiAction::Loop(l) => Some(l.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    const ONE_LAYER: [LoopLayer; 4] = [
+        LoopLayer::Playing,
+        LoopLayer::Empty,
+        LoopLayer::Empty,
+        LoopLayer::Empty,
+    ];
+
+    #[test]
+    fn loop_strip_buttons_emit_actions() {
+        let st = loop_state(ONE_LAYER, LoopTransport::Playing);
+        let mut d = drive::Driver::new(true, DEFAULT_WINDOW);
+        d.frame(&st, vec![]);
+        d.frame(&st, vec![]);
+        let strip = d.ui.layout_report().loop_strip.expect("strip shown");
+        for needle in [
+            "\u{25CF}", "\u{25A0}", "Undo", "Clear", "click", "1", "Export",
+        ] {
+            let r = d
+                .find_in(needle, strip)
+                .unwrap_or_else(|| panic!("{needle:?} not in the strip"));
+            d.click_at(&st, r.center());
+        }
+        assert_eq!(
+            loop_actions(&d),
+            vec![
+                LoopAction::Record,
+                LoopAction::PlayStop,
+                LoopAction::Undo,
+                LoopAction::Clear,
+                LoopAction::SetMetronome(false),
+                LoopAction::SetLayerMuted {
+                    layer: 0,
+                    muted: true
+                },
+                LoopAction::Export,
+            ]
+        );
+    }
+
+    #[test]
+    fn loop_strip_is_absent_without_a_looper() {
+        let with = loop_state(ONE_LAYER, LoopTransport::Playing);
+        let without = state(ControllerKind::DualSense);
+        for standalone in [true, false] {
+            let a = settle(MIN_WINDOW, &with, standalone);
+            let b = settle(MIN_WINDOW, &without, standalone);
+            assert!(a.loop_strip.is_some());
+            assert_eq!(b.loop_strip, None);
+            assert_eq!((a.header, a.rack), (b.header, b.rack));
+            let strip_h = a.loop_strip.unwrap().height();
+            assert!((b.center.top() + strip_h - a.center.top()).abs() < 1.0);
+        }
+    }
+
+    #[test]
+    fn tempo_is_locked_while_layers_exist() {
+        for (layers, want) in [(ONE_LAYER, false), ([LoopLayer::Empty; 4], true)] {
+            let st = loop_state(layers, LoopTransport::Idle);
+            let mut d = drive::Driver::new(true, DEFAULT_WINDOW);
+            d.frame(&st, vec![]);
+            d.frame(&st, vec![]);
+            let strip = d.ui.layout_report().loop_strip.expect("strip shown");
+            let r = d.find_in("90", strip).expect("bpm value shown");
+            d.drag(&st, r.center(), Vec2::new(40.0, 0.0));
+            let moved = loop_actions(&d)
+                .iter()
+                .any(|a| matches!(a, LoopAction::SetBpm(_)));
+            assert_eq!(moved, want, "layers {layers:?}: {:?}", d.actions);
+        }
+    }
+
+    #[test]
+    fn layout_fits_with_the_loop_strip() {
+        let st = loop_state(ONE_LAYER, LoopTransport::Playing);
+        let mut d = drive::Driver::new(true, MIN_WINDOW);
+        for _ in 0..4 {
+            d.frame(&st, vec![]);
+        }
+        let r = d.ui.layout_report().clone();
+        let strip = r.loop_strip.expect("strip shown");
+        assert!(strip.height() <= 34.0, "one row: {strip:?}");
+        assert!(strip.right() <= MIN_WINDOW.x + 0.5);
+        let export = d.find_in("Export", strip).expect("whole strip visible");
+        assert!(export.right() <= strip.right(), "{export:?} in {strip:?}");
+        assert!(r.center.height() >= 200.0, "{:?}", r.center);
+        for pad in ["TRIANGLE", "RIGHT"] {
+            let t = d.find(pad).expect("last pad row drawn");
+            // The pad is 34 px tall; its label sits 3 px below its top.
+            assert!(
+                t.top() - 3.0 + 34.0 <= r.left.bottom() + 0.5,
+                "{pad} {t:?} below the wing {:?}",
+                r.left
+            );
+        }
+    }
+
+    #[test]
+    fn loop_offset_row_emits_action() {
+        let mut st = popover_state();
+        st.looper = loop_state(ONE_LAYER, LoopTransport::Playing).looper;
+        let mut d = drive::Driver::new(true, DEFAULT_WINDOW);
+        d.frame(&st, vec![]);
+        d.click(&st, "\u{2699} Audio/MIDI");
+        // The popover is painted last: the topmost "0" is its offset value.
+        let r = d.find("0").expect("loop offset row");
+        d.drag(&st, r.center(), Vec2::new(30.0, 0.0));
+        let offs: Vec<f32> = loop_actions(&d)
+            .iter()
+            .filter_map(|a| match a {
+                LoopAction::SetOffsetMs(v) => Some(*v),
+                _ => None,
+            })
+            .collect();
+        assert!(!offs.is_empty(), "{:?}", d.actions);
+        assert!(
+            offs.iter().all(|v| (-100.0..=100.0).contains(v)),
+            "{offs:?}"
+        );
+    }
+
     fn popover_state() -> UiViewState {
         let mut st = state(ControllerKind::DualSense);
         st.audio_output_devices = vec!["Speakers".into(), "Headphones".into()];
@@ -795,6 +954,33 @@ pub(crate) mod drive {
             self.frame(st, vec![Event::PointerMoved(pos)]);
             self.frame(st, vec![b(true)]);
             self.frame(st, vec![b(false)]);
+            self.frame(st, vec![]);
+        }
+
+        /// Rect of the topmost painted text equal to `needle` inside `area`.
+        pub fn find_in(&self, needle: &str, area: Rect) -> Option<Rect> {
+            self.painted_text()
+                .into_iter()
+                .rev()
+                .find(|(t, r)| t.trim() == needle && area.contains(r.center()))
+                .map(|(_, r)| r)
+        }
+
+        /// Press at `from`, move by `delta` in steps, release, then settle one more frame.
+        pub fn drag(&mut self, st: &UiViewState, from: Pos2, delta: Vec2) {
+            let b = |pos, pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            self.frame(st, vec![Event::PointerMoved(from)]);
+            self.frame(st, vec![b(from, true)]);
+            for k in 1..=4 {
+                let p = from + delta * (k as f32 / 4.0);
+                self.frame(st, vec![Event::PointerMoved(p)]);
+            }
+            self.frame(st, vec![b(from + delta, false)]);
             self.frame(st, vec![]);
         }
 
