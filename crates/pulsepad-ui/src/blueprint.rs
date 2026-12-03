@@ -2,6 +2,7 @@
 //!
 //! All geometry lives in a normalized `0..1 x 0..1` space whose aspect is [`ASPECT`] (520:250).
 //! Circle radii and polygon offsets are expressed in "height units" so shapes stay isotropic.
+use crate::labels::LabelGroup;
 use crate::theme::*;
 use egui::{
     epaint::StrokeKind, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Shape as EShape,
@@ -649,9 +650,41 @@ fn to_px(r: Rect, p: Pos2) -> Pos2 {
     Pos2::new(r.min.x + p.x * r.width(), r.min.y + p.y * r.height())
 }
 
+/// Space a label column needs between the area's edge and the controller body (px).
+pub const LABEL_MIN_W: f32 = 78.0;
+/// Gap between a label and the controller body (px).
+const LABEL_GAP: f32 = 8.0;
+
+/// Horizontal extent of the body in normalized drawing units.
+fn shell_x(kind: ControllerKind) -> (f32, f32) {
+    cached(kind)
+        .layout
+        .shell
+        .iter()
+        .fold((f32::MAX, f32::MIN), |(a, b), p| (a.min(p.x), b.max(p.x)))
+}
+
+/// Where the drawing goes inside `avail`: [`fit_rect`], made narrower when needed so each
+/// side keeps [`LABEL_MIN_W`] of room for labels beside the body.
+pub fn drawing_rect(kind: ControllerKind, avail: Rect) -> Rect {
+    let r = fit_rect(avail);
+    let (sx0, _) = shell_x(kind);
+    let need = LABEL_MIN_W + LABEL_GAP;
+    let margin = r.min.x - avail.min.x + sx0 * r.width();
+    if margin >= need || sx0 >= 0.5 {
+        return r;
+    }
+    // margin(w) = (avail.w - w) / 2 + sx0 * w  =>  w = (avail.w / 2 - need) / (0.5 - sx0)
+    let w = ((avail.width() * 0.5 - need) / (0.5 - sx0)).max(1.0);
+    fit_rect(Rect::from_center_size(
+        avail.center(),
+        Vec2::new(w, avail.height()),
+    ))
+}
+
 /// Pure hit-test: which physical control (if any) lies under `pos` when the blueprint is fitted into `rect`.
 pub fn hit_test_control(kind: ControllerKind, rect: Rect, pos: Pos2) -> Option<ControlId> {
-    let r = fit_rect(rect);
+    let r = drawing_rect(kind, rect);
     if !r.contains(pos) {
         return None;
     }
@@ -828,12 +861,184 @@ fn glyph(ui: &Ui, id: ControlId, c: Pos2, rad: f32, col: Color32) {
 
 /// Paint the blueprint into the fitted portion of `avail`; returns the control clicked this frame.
 /// Mouse input on the drawing this frame.
-#[derive(Copy, Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BlueprintInput {
     /// Control clicked (press and release on it).
     pub clicked: Option<ControlId>,
     /// Control under the press while the button is held.
     pub held: Option<ControlId>,
+    /// Screen rects of the control labels painted.
+    pub labels: Vec<Rect>,
+    /// Screen bounding box of the controller body.
+    pub shell: Rect,
+}
+
+/// Controls whose activity lights a label group.
+fn group_controls(g: LabelGroup) -> &'static [ControlId] {
+    use ControlId::*;
+    match g {
+        LabelGroup::L2 => &[L2],
+        LabelGroup::R2 => &[R2],
+        LabelGroup::LeftStick => &[LeftStickX],
+        LabelGroup::RightStick => &[RightStickX],
+        LabelGroup::Tilt => &[GyroPitch, GyroRoll, GyroYaw],
+        LabelGroup::Shake => &[Shake],
+        LabelGroup::Touchpad => &[Touch1X, Touch2X],
+        LabelGroup::Bumpers => &[L1, R1],
+    }
+}
+
+/// Paint the control labels beside the body, each with a hairline to its control. Returns
+/// the label rects.
+#[allow(clippy::too_many_arguments)]
+fn paint_labels(
+    ui: &Ui,
+    avail: Rect,
+    r: Rect,
+    lay: &Layout,
+    shell: Rect,
+    snap: &ControllerSnapshot,
+    labels: &[(LabelGroup, String)],
+) -> Vec<Rect> {
+    let font = FontId::monospace(8.5);
+    let row = 12.0;
+    let measure = |t: &str| {
+        ui.painter()
+            .layout_no_wrap(t.to_string(), font.clone(), LABEL)
+            .size()
+            .x
+    };
+    let centre_of = |id: ControlId| {
+        lay.controls
+            .iter()
+            .find(|(c, _)| *c == id)
+            .map(|(_, s)| to_px(r, s.center()))
+    };
+    // Grips: where the hands are, for tilt and shake.
+    let grip = |left: bool| {
+        let x = if left {
+            shell.min.x + 0.14 * shell.width()
+        } else {
+            shell.max.x - 0.14 * shell.width()
+        };
+        Pos2::new(x, shell.min.y + 0.8 * shell.height())
+    };
+    let anchor = |g: LabelGroup| -> Pos2 {
+        let fallback = shell.center();
+        match g {
+            LabelGroup::L2 => centre_of(ControlId::L2).unwrap_or(fallback),
+            LabelGroup::R2 => centre_of(ControlId::R2).unwrap_or(fallback),
+            LabelGroup::Bumpers => centre_of(ControlId::L1).unwrap_or(fallback),
+            LabelGroup::LeftStick => centre_of(ControlId::LeftStickX).unwrap_or(fallback),
+            LabelGroup::RightStick => centre_of(ControlId::RightStickX).unwrap_or(fallback),
+            LabelGroup::Tilt => grip(true),
+            LabelGroup::Shake => grip(false),
+            LabelGroup::Touchpad => {
+                Pos2::new(shell.center().x, shell.min.y + 0.08 * shell.height())
+            }
+        }
+    };
+    let colour = |g: LabelGroup| {
+        let on = snap.connected
+            && group_controls(g)
+                .iter()
+                .any(|c| control_level(snap, *c) > 0.05);
+        if on {
+            AMBER
+        } else {
+            LABEL
+        }
+    };
+    let leader = |from: Pos2, to: Pos2, col: Color32| {
+        ui.painter()
+            .line_segment([from, to], Stroke::new(0.6, col.gamma_multiply(0.6)));
+    };
+    let mut rects = Vec::new();
+    // Side columns, each label level with its control, pushed down to clear the one above.
+    for left in [true, false] {
+        let mut col: Vec<(LabelGroup, &str, Pos2)> = labels
+            .iter()
+            .filter(|(g, _)| {
+                let on_left = matches!(
+                    g,
+                    LabelGroup::L2 | LabelGroup::Bumpers | LabelGroup::LeftStick | LabelGroup::Tilt
+                );
+                *g != LabelGroup::Touchpad && on_left == left
+            })
+            .map(|(g, t)| (*g, t.as_str(), anchor(*g)))
+            .collect();
+        col.sort_by(|a, b| a.2.y.total_cmp(&b.2.y));
+        let (x0, x1) = if left {
+            (avail.min.x + 2.0, shell.min.x - LABEL_GAP)
+        } else {
+            (shell.max.x + LABEL_GAP, avail.max.x - 2.0)
+        };
+        let max_w = (x1 - x0).max(0.0);
+        let mut next_y = avail.min.y + row * 0.5 + 1.0;
+        let last_y = avail.max.y - row * 0.5 - 1.0;
+        for (g, text, a) in col {
+            let y = a.y.max(next_y).min(last_y);
+            next_y = y + row;
+            let text = crate::panels::elide(text, max_w, &measure);
+            let w = measure(&text).min(max_w);
+            let rect = if left {
+                Rect::from_min_max(
+                    Pos2::new(x1 - w, y - row * 0.5),
+                    Pos2::new(x1, y + row * 0.5),
+                )
+            } else {
+                Rect::from_min_max(
+                    Pos2::new(x0, y - row * 0.5),
+                    Pos2::new(x0 + w, y + row * 0.5),
+                )
+            };
+            let c = colour(g);
+            let (align, at) = if left {
+                (Align2::RIGHT_CENTER, Pos2::new(x1, y))
+            } else {
+                (Align2::LEFT_CENTER, Pos2::new(x0, y))
+            };
+            ui.painter().text(at, align, text, font.clone(), c);
+            let edge = if left {
+                Pos2::new(x1 + 2.0, y)
+            } else {
+                Pos2::new(x0 - 2.0, y)
+            };
+            leader(edge, a, c);
+            rects.push(rect);
+        }
+    }
+    // Touchpad: centred above the body, between the shoulders (targets, then the press role).
+    if let Some((g, text)) = labels.iter().find(|(g, _)| *g == LabelGroup::Touchpad) {
+        let max_w = 0.26 * r.width();
+        let lines: Vec<String> = match text.split_once(" · press: ") {
+            Some((t, press)) => vec![t.to_string(), format!("press: {press}")],
+            None => vec![text.clone()],
+        };
+        let h = row * lines.len() as f32;
+        let bottom = shell.min.y - 2.0;
+        let top = (bottom - h).max(avail.min.y + 1.0);
+        let c = colour(*g);
+        let mut w: f32 = 0.0;
+        for (i, line) in lines.iter().enumerate() {
+            let line = crate::panels::elide(line, max_w, &measure);
+            w = w.max(measure(&line).min(max_w));
+            ui.painter().text(
+                Pos2::new(r.center().x, top + row * (i as f32 + 0.5)),
+                Align2::CENTER_CENTER,
+                line,
+                font.clone(),
+                c,
+            );
+        }
+        let rect = Rect::from_min_max(
+            Pos2::new(r.center().x - w * 0.5, top),
+            Pos2::new(r.center().x + w * 0.5, top + h),
+        );
+        leader(Pos2::new(r.center().x, rect.max.y), anchor(*g), c);
+        rects.push(rect);
+    }
+    rects
 }
 
 pub fn paint_blueprint(
@@ -842,8 +1047,9 @@ pub fn paint_blueprint(
     kind: ControllerKind,
     snap: &ControllerSnapshot,
     selected: Option<ControlId>,
+    labels: &[(LabelGroup, String)],
 ) -> BlueprintInput {
-    let r = fit_rect(avail);
+    let r = drawing_rect(kind, avail);
     let resp = ui.interact(r, ui.id().with("blueprint"), Sense::click());
     let cache = cached(kind);
     let lay = &cache.layout;
@@ -1026,7 +1232,8 @@ pub fn paint_blueprint(
                 }
             }
         }
-        if active && !matches!(id, ControlId::Touch1X) {
+        let labelled = labels.iter().any(|(g, _)| group_controls(*g).contains(id));
+        if active && !labelled && !matches!(id, ControlId::Touch1X) {
             callouts.push((*id, shape.center(), lvl));
         }
     }
@@ -1062,16 +1269,23 @@ pub fn paint_blueprint(
                 AMBER,
             );
         }
-        if callouts.len() < 8 && snap.touch.iter().any(|t| t.active) {
+        let touch_labelled = labels.iter().any(|(g, _)| *g == LabelGroup::Touchpad);
+        if callouts.len() < 8 && !touch_labelled && snap.touch.iter().any(|t| t.active) {
             callouts.push((ControlId::Touch1X, Pos2::new(0.5, 0.24), 1.0));
         }
     }
-    // Leader-line callouts into the side margins, each label level with its control (pushed
-    // down only to avoid the label above it).
     let (sx0, sx1) = lay
         .shell
         .iter()
         .fold((f32::MAX, f32::MIN), |(a, b), p| (a.min(p.x), b.max(p.x)));
+    let (sy0, sy1) = lay
+        .shell
+        .iter()
+        .fold((f32::MAX, f32::MIN), |(a, b), p| (a.min(p.y), b.max(p.y)));
+    let shell = Rect::from_min_max(to_px(r, n(sx0, sy0)), to_px(r, n(sx1, sy1)));
+    let label_rects = paint_labels(ui, avail, r, lay, shell, snap, labels);
+    // Leader-line callouts into the side margins, each label level with its control (pushed
+    // down only to avoid the label above it and the control labels).
     let margin = [to_px(r, n(sx0, 0.0)).x - 6.0, to_px(r, n(sx1, 0.0)).x + 6.0];
     for left in [true, false] {
         let mut side: Vec<(ControlId, Pos2, f32)> = callouts
@@ -1083,7 +1297,13 @@ pub fn paint_blueprint(
         side.sort_by(|a, b| a.1.y.total_cmp(&b.1.y));
         let mut next_y = r.min.y + 10.0;
         for (id, anchor, lvl) in side {
-            let y = anchor.y.max(next_y).min(r.max.y - 4.0);
+            let mut y = anchor.y.max(next_y);
+            while let Some(l) = label_rects.iter().find(|l| {
+                (l.center().x < r.center().x) == left && y + 7.0 > l.min.y && y - 7.0 < l.max.y
+            }) {
+                y = l.max.y + 7.0;
+            }
+            let y = y.min(r.max.y - 4.0);
             next_y = y + 13.0;
             let (mx, ex) = if left {
                 (margin[0], r.min.x + 2.0)
@@ -1122,7 +1342,12 @@ pub fn paint_blueprint(
     } else {
         None
     };
-    BlueprintInput { clicked, held }
+    BlueprintInput {
+        clicked,
+        held,
+        labels: label_rects,
+        shell,
+    }
 }
 
 #[cfg(test)]
@@ -1130,8 +1355,12 @@ mod tests {
     use super::*;
 
     const RECT: fn() -> Rect = || Rect::from_min_size(Pos2::ZERO, Vec2::new(520.0, 250.0));
+    /// Hit-test at canvas px `(x, y)` of the 520 x 250 drawing, wherever `drawing_rect`
+    /// puts the drawing inside `RECT` (it narrows it to leave room for labels).
     fn hit(kind: ControllerKind, x: f32, y: f32) -> Option<ControlId> {
-        hit_test_control(kind, RECT(), Pos2::new(x, y))
+        let d = drawing_rect(kind, RECT());
+        let p = to_px(d, Pos2::new(x / 520.0, y / 250.0));
+        hit_test_control(kind, RECT(), p)
     }
     #[test]
     fn dualsense_blueprint_hit_test_selects_touchpad_and_face_buttons() {
@@ -1157,7 +1386,7 @@ mod tests {
             ControllerKind::Generic,
         ] {
             for (id, shape) in layout(kind).controls {
-                let c = to_px(fit_rect(RECT()), shape.center());
+                let c = to_px(drawing_rect(kind, RECT()), shape.center());
                 let got = hit_test_control(kind, RECT(), c);
                 assert_eq!(got, Some(id), "{kind:?} {id:?} centre {c:?}");
             }

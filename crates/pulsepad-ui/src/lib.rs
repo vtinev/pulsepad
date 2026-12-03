@@ -2,6 +2,7 @@
 //! PulsePad "Obsidian CAD" vector-studio UI built on `egui` (no windowing deps; hosts bring their own).
 pub mod blueprint;
 pub mod bridge;
+pub mod labels;
 pub mod panels;
 #[cfg(test)]
 mod snapshot;
@@ -39,6 +40,10 @@ pub struct LayoutReport {
     pub blueprint: Rect,
     /// The spectrum area.
     pub spectrum: Rect,
+    /// Control labels painted beside the drawing.
+    pub labels: Vec<Rect>,
+    /// Bounding box of the controller body on screen.
+    pub shell: Rect,
 }
 
 impl Default for LayoutReport {
@@ -54,6 +59,8 @@ impl Default for LayoutReport {
             rack_bays: Vec::new(),
             blueprint: z,
             spectrum: z,
+            labels: Vec::new(),
+            shell: z,
         }
     }
 }
@@ -191,7 +198,10 @@ impl PulsePadUi {
                     kind,
                     &state.snapshot,
                     self.local.selected_control,
+                    &labels::control_labels(&state.preset),
                 );
+                self.report.labels = input.labels.clone();
+                self.report.shell = input.shell;
                 if let Some(c) = input.clicked.or(input.held) {
                     self.local.selected_control = Some(c);
                 }
@@ -210,7 +220,7 @@ impl PulsePadUi {
                     }
                     self.local.blueprint_audition = pad;
                 }
-                self.report.blueprint = blueprint::fit_rect(bp);
+                self.report.blueprint = blueprint::drawing_rect(kind, bp);
                 self.report.spectrum = vz;
                 if visualizer::paint_visualizer(ui, vz, &self.viz) {
                     self.viz.mode = self.viz.mode.next();
@@ -219,6 +229,8 @@ impl PulsePadUi {
             });
         rep.center = c.inner;
         rep.blueprint = self.report.blueprint;
+        rep.labels = std::mem::take(&mut self.report.labels);
+        rep.shell = self.report.shell;
         rep.spectrum = self.report.spectrum;
         self.report = rep;
     }
@@ -260,6 +272,62 @@ mod tests {
     }
 
     /// Runs several frames in ONE context so layout settles, then returns the layout report.
+    /// Factory preset 01's mapping (the UI crate cannot see the DSP presets): every label
+    /// group has a role.
+    fn preset_01_like() -> pulsepad_core::Preset {
+        use pulsepad_core::{ModSlot, ModSource as S, ModTarget as T};
+        let mut p = pulsepad_core::Preset::default();
+        p.name = "01 · Obsidian Reese + Foley".into();
+        p.octave_shift = true;
+        let list = [
+            (S::L2, T::FilterCutoff),
+            (S::R2, T::Volume),
+            (S::R2, T::FilterCutoff),
+            (S::GyroPitch, T::FilterCutoff),
+            (S::GyroRoll, T::Pan),
+            (S::Shake, T::Stutter),
+            (S::RightStickX, T::Pitch),
+            (S::RightStickY, T::Vibrato),
+            (S::LeftStickX, T::DelayWet),
+            (S::LeftStickY, T::ReverbWet),
+            (S::Touch1X, T::DelayFeedback),
+            (S::Touch1Y, T::DelayTime),
+        ];
+        for (slot, (source, target)) in p.mod_slots.iter_mut().zip(list) {
+            *slot = ModSlot {
+                enabled: true,
+                source,
+                target,
+                depth: 0.5,
+            };
+        }
+        p
+    }
+
+    #[test]
+    fn labels_do_not_overlap_at_min_window() {
+        let mut st = state(ControllerKind::DualSense);
+        st.preset = preset_01_like();
+        for size in [MIN_WINDOW, DEFAULT_WINDOW] {
+            let r = settle(size, &st, true);
+            assert_eq!(r.labels.len(), 8, "{size:?}: every group labelled");
+            let shell = r.shell;
+            for (i, a) in r.labels.iter().enumerate() {
+                assert!(
+                    r.center.contains_rect(*a),
+                    "{size:?} label {a:?} outside centre"
+                );
+                assert!(
+                    !a.intersects(shell),
+                    "{size:?} label {a:?} on the shell {shell:?}"
+                );
+                for b in &r.labels[i + 1..] {
+                    assert!(!a.intersects(*b), "{size:?} labels {a:?} and {b:?} overlap");
+                }
+            }
+        }
+    }
+
     fn settle(size: Vec2, st: &UiViewState, standalone: bool) -> LayoutReport {
         let ctx = Context::default();
         let (_tx, rx) = rtrb::RingBuffer::<f32>::new(64);

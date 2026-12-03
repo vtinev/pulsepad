@@ -203,6 +203,34 @@ fn live_state(kind: ControllerKind) -> UiViewState {
     st.snapshot.set_button(ControlId::Cross, true);
     st.snapshot.set_button(ControlId::DpadLeft, true);
     st.preset_names = vec!["01 · Obsidian Reese + Foley".into()];
+    // Preset 01's mapping, so the drawing shows its control labels.
+    {
+        use pulsepad_core::{ModSlot, ModSource as S, ModTarget as T};
+        st.preset.name = "01 · Obsidian Reese + Foley".into();
+        st.preset.octave_shift = true;
+        let list = [
+            (S::L2, T::FilterCutoff),
+            (S::R2, T::Volume),
+            (S::R2, T::FilterCutoff),
+            (S::GyroPitch, T::FilterCutoff),
+            (S::GyroRoll, T::Pan),
+            (S::Shake, T::Stutter),
+            (S::RightStickX, T::Pitch),
+            (S::RightStickY, T::Vibrato),
+            (S::LeftStickX, T::DelayWet),
+            (S::LeftStickY, T::ReverbWet),
+            (S::Touch1X, T::DelayFeedback),
+            (S::Touch1Y, T::DelayTime),
+        ];
+        for (slot, (source, target)) in st.preset.mod_slots.iter_mut().zip(list) {
+            *slot = ModSlot {
+                enabled: true,
+                source,
+                target,
+                depth: 0.5,
+            };
+        }
+    }
     st
 }
 
