@@ -833,7 +833,7 @@ mod tests {
         }
     }
 
-    /// Regression: releasing L2 on preset 06 sent CC7 = 0, which muted the receiving synth for
+    /// Regression: releasing a Volume trigger on preset 06 sent CC7 = 0, which muted the receiving synth for
     /// good (preset changes never restored it).
     #[test]
     fn releasing_a_trigger_mapped_to_volume_never_mutes_the_receiving_synth() {
@@ -841,7 +841,7 @@ mod tests {
         let mut r = ControlRouter::new();
         let mut b = buf();
         let mut pull = snap();
-        pull.l2 = 1.0;
+        pull.r2 = 1.0; // preset 06: R2 -> Volume
         let mut volumes = Vec::new();
         for s in [&pull, &snap()] {
             for _ in 0..200 {
@@ -869,7 +869,7 @@ mod tests {
         let mut r = ControlRouter::new();
         let mut b = buf();
         let mut pull = snap();
-        pull.l2 = 1.0;
+        pull.r2 = 1.0; // preset 06: R2 -> Volume
         for s in [&pull, &snap()] {
             for _ in 0..200 {
                 r.process(s, &preset, 0.0026, &mut b);

@@ -1,8 +1,8 @@
 //! Seven curated factory presets and the user-preset store (`.ron` files).
 use pulsepad_core::{
-    default_pad, CurveKind, FilterMode, FilterParams, FxParams, HapticMode, ModSlot, ModSource,
-    ModTarget, PadConfig, PadRole, Preset, ScaleKind, SynthParams, TriggerProfile, MOD_SLOT_COUNT,
-    PAD_COUNT,
+    default_pad, ControlId, ControlShape, CurveKind, FilterMode, FilterParams, FxParams,
+    HapticMode, ModSlot, ModSource, ModTarget, PadConfig, PadRole, Preset, ScaleKind, SynthParams,
+    TriggerProfile, MOD_SLOT_COUNT, PAD_COUNT,
 };
 use std::fs;
 use std::io;
@@ -33,6 +33,15 @@ fn pads(notes: [u8; PAD_COUNT], roles: [PadRole; PAD_COUNT]) -> Vec<PadConfig> {
             role: roles[i],
         })
         .collect()
+}
+
+/// Gyro tilt dead zone: normal handling around level changes nothing (spec 6.1).
+fn gyro_shapes() -> Vec<(ControlId, ControlShape)> {
+    let dz = ControlShape {
+        deadzone: 0.15,
+        ..ControlShape::default()
+    };
+    vec![(ControlId::GyroPitch, dz), (ControlId::GyroRoll, dz)]
 }
 
 const S: PadRole = PadRole::Sampler;
@@ -75,12 +84,23 @@ pub fn factory_presets() -> Vec<Preset> {
                 reverb_wet: 0.25,
                 ..FxParams::default()
             },
+            // Shared layout (spec 6.1); L2 opens the filter.
             mod_slots: slots(&[
                 (Src::L2, Tgt::FilterCutoff, 0.9),
+                (Src::R2, Tgt::Volume, 0.6),
+                (Src::R2, Tgt::FilterCutoff, 0.4),
+                (Src::GyroPitch, Tgt::FilterCutoff, 0.5),
+                (Src::GyroRoll, Tgt::Pan, 0.8),
+                (Src::Shake, Tgt::Stutter, 1.0),
+                (Src::RightStickX, Tgt::Pitch, 0.17),
+                (Src::RightStickY, Tgt::Vibrato, 1.0),
+                (Src::LeftStickX, Tgt::DelayWet, 0.6),
+                (Src::LeftStickY, Tgt::ReverbWet, 0.6),
                 (Src::Touch1X, Tgt::DelayFeedback, 0.6),
                 (Src::Touch1Y, Tgt::DelayTime, 0.5),
-                (Src::GyroPitch, Tgt::ReverbWet, 0.7),
             ]),
+            control_shapes: gyro_shapes(),
+            octave_shift: true,
             pads: pads([36, 37, 38, 39, 33, 36, 38, 40], [S, S, S, S, Y, Y, Y, Y]),
             l2_trigger: TriggerProfile::Spring {
                 start: 0.2,
@@ -118,11 +138,24 @@ pub fn factory_presets() -> Vec<Preset> {
                 reverb_wet: 0.3,
                 ..FxParams::default()
             },
+            // Shared layout; L2 bends the tape, R2 keeps a little drive.
             mod_slots: slots(&[
-                (Src::R2, Tgt::FilterDrive, 0.6),
-                (Src::R2, Tgt::Bitcrush, 0.25),
+                (Src::L2, Tgt::Tape, 1.0),
+                (Src::R2, Tgt::Volume, 0.6),
+                (Src::R2, Tgt::FilterCutoff, 0.4),
+                (Src::R2, Tgt::FilterDrive, 0.3),
+                (Src::GyroPitch, Tgt::FilterCutoff, 0.5),
                 (Src::GyroRoll, Tgt::Pan, 0.8),
+                (Src::Shake, Tgt::Stutter, 1.0),
+                (Src::RightStickX, Tgt::Pitch, 0.17),
+                (Src::RightStickY, Tgt::Vibrato, 1.0),
+                (Src::LeftStickX, Tgt::DelayWet, 0.6),
+                (Src::LeftStickY, Tgt::ReverbWet, 0.6),
+                (Src::Touch1X, Tgt::DelayTime, 0.5),
+                (Src::Touch1Y, Tgt::DelayFeedback, 0.5),
             ]),
+            control_shapes: gyro_shapes(),
+            octave_shift: true,
             pads: pads([36, 37, 38, 39, 0, 0, 0, 0], [S, S, S, S, Y, Y, Y, Y]),
             r2_trigger: TriggerProfile::Spring {
                 start: 0.3,
@@ -160,15 +193,26 @@ pub fn factory_presets() -> Vec<Preset> {
                 reverb_wet: 0.6,
                 ..FxParams::default()
             },
+            // Touch + tilt performance on top of the shared layout; L2 swells the reverb.
             mod_slots: slots(&[
                 (Src::Touch1Y, Tgt::Pitch, 0.5),
                 (Src::Touch1X, Tgt::FilterCutoff, 0.4),
                 (Src::Touch2X, Tgt::DelayWet, 0.6),
                 (Src::Touch2Y, Tgt::DelayFeedback, 0.3),
                 (Src::GyroPitch, Tgt::FilterCutoff, 0.7),
-                (Src::GyroRoll, Tgt::ReverbSize, 0.6),
-                (Src::GyroYaw, Tgt::Pan, 0.5),
+                (Src::GyroRoll, Tgt::Pan, 0.8),
+                (Src::GyroYaw, Tgt::ReverbSize, 0.6),
+                (Src::L2, Tgt::ReverbWet, 0.6),
+                (Src::R2, Tgt::Volume, 0.6),
+                (Src::R2, Tgt::FilterCutoff, 0.4),
+                (Src::Shake, Tgt::Stutter, 1.0),
+                (Src::RightStickX, Tgt::Pitch, 0.17),
+                (Src::RightStickY, Tgt::Vibrato, 1.0),
+                (Src::LeftStickX, Tgt::DelayWet, 0.5),
+                (Src::LeftStickY, Tgt::ReverbWet, 0.5),
             ]),
+            control_shapes: gyro_shapes(),
+            octave_shift: true,
             pads: pads([57, 60, 62, 64, 67, 69, 72, 74], [Y; 8]),
             lightbar_rgb: [60, 160, 255],
             output_gain: 6.0,
@@ -193,13 +237,22 @@ pub fn factory_presets() -> Vec<Preset> {
                 reverb_wet: 0.1,
                 ..FxParams::default()
             },
+            // Drum targets on the shared layout; shake stutter stays the signature.
             mod_slots: slots(&[
                 (Src::Touch1X, Tgt::Bitcrush, 0.8),
                 (Src::Touch1Y, Tgt::SamplerPitch, 0.6),
                 (Src::Shake, Tgt::Stutter, 1.0),
                 (Src::Shake, Tgt::SamplerStart, 0.3),
                 (Src::R2, Tgt::Bitcrush, 0.9),
+                (Src::L2, Tgt::FilterCutoff, -0.9),
+                (Src::GyroPitch, Tgt::SamplerPitch, 0.4),
+                (Src::GyroRoll, Tgt::Pan, 0.8),
+                (Src::RightStickX, Tgt::SamplerPitch, 0.5),
+                (Src::RightStickY, Tgt::Tape, 1.0),
+                (Src::LeftStickX, Tgt::DelayWet, 0.6),
+                (Src::LeftStickY, Tgt::ReverbWet, 0.6),
             ]),
+            control_shapes: gyro_shapes(),
             pads: pads([36, 37, 38, 39, 40, 41, 42, 43], [S; 8]),
             r2_trigger: TriggerProfile::Detent {
                 start: 0.55,
@@ -240,12 +293,24 @@ pub fn factory_presets() -> Vec<Preset> {
                 reverb_wet: 0.1,
                 ..FxParams::default()
             },
+            // Keeps its stick filter; triggers, tilt, shake and touch follow the shared layout.
             mod_slots: slots(&[
                 (Src::LeftStickX, Tgt::FilterCutoff, 0.9),
                 (Src::LeftStickY, Tgt::FilterResonance, 0.2),
-                (Src::RightStickX, Tgt::Pitch, 0.1),
+                (Src::RightStickX, Tgt::Pitch, 0.17),
                 (Src::RightStickY, Tgt::FilterDrive, 0.4),
+                (Src::L2, Tgt::FilterCutoff, 0.7),
+                (Src::L2, Tgt::FilterDrive, 0.4),
+                (Src::R2, Tgt::Volume, 0.6),
+                (Src::R2, Tgt::FilterCutoff, 0.4),
+                (Src::GyroPitch, Tgt::FilterCutoff, 0.5),
+                (Src::GyroRoll, Tgt::Pan, 0.8),
+                (Src::Shake, Tgt::Stutter, 1.0),
+                (Src::Touch1X, Tgt::DelayTime, 0.5),
+                (Src::Touch1Y, Tgt::DelayFeedback, 0.5),
             ]),
+            control_shapes: gyro_shapes(),
+            octave_shift: true,
             pads: pads([36, 37, 38, 39, 36, 39, 41, 43], [S, S, S, S, Y, Y, Y, Y]),
             lightbar_rgb: [120, 255, 60],
             arp: pulsepad_core::ArpParams {
@@ -284,15 +349,30 @@ pub fn factory_presets() -> Vec<Preset> {
                 delay_time_s: 0.45,
                 delay_feedback: 0.4,
                 delay_wet: 0.2,
-                reverb_wet: 0.55,
+                reverb_wet: 0.35,
                 ..FxParams::default()
             },
+            // Shared layout; L2 swells the reverb.
             mod_slots: slots(&[
-                (Src::L2, Tgt::Volume, 0.5),
-                (Src::R2, Tgt::ReverbWet, 0.4),
-                (Src::R2, Tgt::DelayWet, 0.3),
-                (Src::GyroRoll, Tgt::Pan, 0.4),
+                (Src::L2, Tgt::ReverbWet, 0.65),
+                (Src::L2, Tgt::ReverbSize, 0.5),
+                (Src::L2, Tgt::DelayWet, 0.4),
+                (Src::L2, Tgt::FilterResonance, 0.5),
+                (Src::R2, Tgt::Volume, 0.6),
+                (Src::R2, Tgt::FilterCutoff, 0.4),
+                (Src::GyroPitch, Tgt::FilterCutoff, 0.5),
+                (Src::GyroRoll, Tgt::Pan, 0.8),
+                (Src::Shake, Tgt::Stutter, 1.0),
+                (Src::RightStickX, Tgt::Pitch, 0.17),
+                (Src::RightStickY, Tgt::Vibrato, 1.0),
+                (Src::LeftStickX, Tgt::DelayWet, 1.0),
+                (Src::LeftStickY, Tgt::ReverbWet, 1.0),
+                // Touch X: more and longer echoes; Y: more repeats.
+                (Src::Touch1X, Tgt::DelayWet, 0.9),
+                (Src::Touch1X, Tgt::DelayTime, 0.3),
+                (Src::Touch1Y, Tgt::DelayFeedback, 0.6),
             ]),
+            control_shapes: gyro_shapes(),
             pads: pads([60, 62, 64, 65, 67, 69, 71, 72], [Y; 8]),
             l2_trigger: TriggerProfile::Spring {
                 start: 0.15,
@@ -327,7 +407,7 @@ pub fn factory_presets() -> Vec<Preset> {
                 (Src::GyroPitch, Tgt::DelayFeedback, 1.0),
                 (Src::GyroRoll, Tgt::Pan, 1.0),
                 (Src::GyroYaw, Tgt::DelayTime, 1.0),
-                (Src::Shake, Tgt::Volume, 1.0),
+                (Src::Shake, Tgt::Vibrato, 1.0),
             ]),
             pads: (0..PAD_COUNT).map(default_pad).collect(),
             lightbar_rgb: [0, 200, 255],
@@ -412,6 +492,222 @@ mod tests {
     use pulsepad_core::{ModSlot, ScaleKind, MOD_SLOT_COUNT, PAD_COUNT};
     use std::fs;
     use std::path::PathBuf;
+
+    use crate::engine::AudioEngine;
+    use crate::router::{MidiEvent, PAD_BUTTONS};
+    use pulsepad_core::ControllerSnapshot;
+
+    /// An analog control the audibility test moves from rest to full travel.
+    #[derive(Copy, Clone, Debug, PartialEq)]
+    pub(crate) enum Probe {
+        L2,
+        R2,
+        LeftStick,
+        RightStick,
+        GyroPitch,
+        GyroRoll,
+        Shake,
+        Touchpad,
+    }
+
+    const PROBES: [Probe; 8] = [
+        Probe::L2,
+        Probe::R2,
+        Probe::LeftStick,
+        Probe::RightStick,
+        Probe::GyroPitch,
+        Probe::GyroRoll,
+        Probe::Shake,
+        Probe::Touchpad,
+    ];
+
+    /// (preset name, control, reason) pairs that may stay inaudible.
+    const EXEMPT: &[(&str, Probe, &str)] = &[];
+
+    const SR: f32 = 48_000.0;
+    const BLOCK: usize = 256;
+    const RENDER_S: f32 = 1.5;
+    /// Skip the first part of each render (smoothing ramps, attacks).
+    const SKIP_S: f32 = 0.25;
+
+    fn moved(probe: Probe, s: &mut ControllerSnapshot) {
+        match probe {
+            Probe::L2 => s.l2 = 1.0,
+            Probe::R2 => s.r2 = 1.0,
+            Probe::LeftStick => (s.lx, s.ly) = (1.0, 1.0),
+            Probe::RightStick => (s.rx, s.ry) = (1.0, 1.0),
+            Probe::GyroPitch => s.imu.pitch = 0.8,
+            Probe::GyroRoll => s.imu.roll = 0.8,
+            Probe::Shake => s.imu.shake = 1.0,
+            Probe::Touchpad => {
+                s.touch[0].active = true;
+                s.touch[0].x = 0.9;
+                s.touch[0].y = 0.1;
+            }
+        }
+    }
+
+    struct Render {
+        l: Vec<f32>,
+        r: Vec<f32>,
+        midi: Vec<MidiEvent>,
+    }
+
+    /// 1.5 s of `preset` with pads 0 and 4 held, the control at rest or at full travel.
+    fn render(preset: &Preset, probe: Option<Probe>) -> Render {
+        let (tx, _rx) = rtrb::RingBuffer::new(1 << 16);
+        let mut e = AudioEngine::new(SR, tx);
+        e.load_preset(preset.clone());
+        let mut s = ControllerSnapshot {
+            connected: true,
+            ..Default::default()
+        };
+        s.set_button(PAD_BUTTONS[0], true);
+        s.set_button(PAD_BUTTONS[4], true);
+        if let Some(p) = probe {
+            moved(p, &mut s);
+        }
+        let (mut l, mut r) = (vec![0.0; BLOCK], vec![0.0; BLOCK]);
+        let mut midi = vec![MidiEvent::AllNotesOff { ch: 0 }; 256];
+        let mut out = Render {
+            l: Vec::new(),
+            r: Vec::new(),
+            midi: Vec::new(),
+        };
+        for _ in 0..(RENDER_S * SR) as usize / BLOCK {
+            let t = e.process_block(&s, &mut l, &mut r, &mut midi);
+            out.l.extend_from_slice(&l);
+            out.r.extend_from_slice(&r);
+            out.midi.extend_from_slice(&midi[..t.midi_count]);
+        }
+        out
+    }
+
+    fn rms(x: &[f32]) -> f32 {
+        (x.iter().map(|v| v * v).sum::<f32>() / x.len().max(1) as f32).sqrt()
+    }
+
+    fn db(a: f32, b: f32) -> f32 {
+        20.0 * (a.max(1e-9) / b.max(1e-9)).log10()
+    }
+
+    /// RMS frequency estimate: rms(diff) / rms(x) (tracks the spectral centroid).
+    fn brightness(x: &[f32]) -> f32 {
+        let d: Vec<f32> = x.windows(2).map(|w| w[1] - w[0]).collect();
+        rms(&d) / rms(x).max(1e-9)
+    }
+
+    fn crossings(x: &[f32]) -> f32 {
+        x.windows(2)
+            .filter(|w| (w[0] < 0.0) != (w[1] < 0.0))
+            .count() as f32
+    }
+
+    /// RMS per 10 ms frame.
+    fn envelope(x: &[f32]) -> Vec<f32> {
+        x.chunks(480).map(rms).collect()
+    }
+
+    fn correlation(a: &[f32], b: &[f32]) -> f32 {
+        let n = a.len().min(b.len()) as f32;
+        let (ma, mb) = (a.iter().sum::<f32>() / n, b.iter().sum::<f32>() / n);
+        let (mut ab, mut aa, mut bb) = (0.0, 0.0, 0.0);
+        for (x, y) in a.iter().zip(b) {
+            ab += (x - ma) * (y - mb);
+            aa += (x - ma) * (x - ma);
+            bb += (y - mb) * (y - mb);
+        }
+        if aa < 1e-12 || bb < 1e-12 {
+            return if aa < 1e-12 && bb < 1e-12 { 1.0 } else { 0.0 };
+        }
+        ab / (aa * bb).sqrt()
+    }
+
+    /// How clearly `probe` changes the sound: >= 1.0 is audible. Takes the largest of level
+    /// (3 dB), brightness (20 %), pitch (30 cents), balance (3 dB) and envelope (0.2 drop in
+    /// correlation).
+    pub(crate) fn audible_score(preset: &Preset, probe: Probe) -> f32 {
+        let a = render(preset, None);
+        let b = render(preset, Some(probe));
+        let k = (SKIP_S * SR) as usize;
+        let mono = |r: &Render| -> Vec<f32> {
+            r.l[k..]
+                .iter()
+                .zip(&r.r[k..])
+                .map(|(l, r)| 0.5 * (l + r))
+                .collect()
+        };
+        let (ma, mb) = (mono(&a), mono(&b));
+        let level = db(rms(&mb), rms(&ma)).abs() / 3.0;
+        let bright = ((brightness(&mb) / brightness(&ma).max(1e-9)) - 1.0).abs() * 100.0 / 20.0;
+        let pitch =
+            (1200.0 * (crossings(&mb).max(1.0) / crossings(&ma).max(1.0)).log2()).abs() / 30.0;
+        let bal = |r: &Render| db(rms(&r.l[k..]), rms(&r.r[k..]));
+        let balance = (bal(&b) - bal(&a)).abs() / 3.0;
+        let env = (1.0 - correlation(&envelope(&ma), &envelope(&mb))).max(0.0) / 0.2;
+        level.max(bright).max(pitch).max(balance).max(env)
+    }
+
+    /// The 7-bit value a CC (or pitch bend, key -1) holds before anything is sent (README,
+    /// "MIDI output"): centred targets 64, volume 100, the rest 0.
+    fn midi_rest(key: i32) -> f32 {
+        match key {
+            -1 => 63.5,
+            10 | 71 | 74 => 64.0,
+            7 => 100.0,
+            _ => 0.0,
+        }
+    }
+
+    /// Largest change (7-bit steps) of any CC or pitch bend while the control moves.
+    fn midi_change(preset: &Preset, probe: Probe) -> f32 {
+        let r = render(preset, Some(probe));
+        let mut span: std::collections::HashMap<i32, (f32, f32)> = Default::default();
+        for e in &r.midi {
+            let (key, v) = match *e {
+                MidiEvent::ControlChange { cc, value, .. } => (cc as i32, value * 127.0),
+                MidiEvent::PitchBend { value, .. } => (-1, (value + 1.0) * 63.5),
+                _ => continue,
+            };
+            let rest = midi_rest(key);
+            let s = span.entry(key).or_insert((rest, rest));
+            *s = (s.0.min(v), s.1.max(v));
+        }
+        span.values().fold(0.0, |m, (lo, hi)| m.max(hi - lo))
+    }
+
+    #[test]
+    fn every_analog_control_is_audible_in_every_factory_preset() {
+        let dead: Vec<String> = std::thread::scope(|sc| {
+            let jobs: Vec<_> = factory_presets()
+                .into_iter()
+                .map(|p| {
+                    sc.spawn(move || {
+                        let mut dead = Vec::new();
+                        for probe in PROBES {
+                            if EXEMPT.iter().any(|(n, c, _)| *n == p.name && *c == probe) {
+                                continue;
+                            }
+                            if p.mute_internal_audio {
+                                let m = midi_change(&p, probe);
+                                if m < 16.0 {
+                                    dead.push(format!("{} / {probe:?}: MIDI span {m:.1}", p.name));
+                                }
+                            } else {
+                                let sc = audible_score(&p, probe);
+                                if sc < 1.0 {
+                                    dead.push(format!("{} / {probe:?}: score {sc:.2}", p.name));
+                                }
+                            }
+                        }
+                        dead
+                    })
+                })
+                .collect();
+            jobs.into_iter().flat_map(|j| j.join().unwrap()).collect()
+        });
+        assert!(dead.is_empty(), "dead controls:\n{}", dead.join("\n"));
+    }
 
     fn tmp(name: &str) -> PathBuf {
         let d = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
