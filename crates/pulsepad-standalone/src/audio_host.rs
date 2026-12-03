@@ -16,9 +16,12 @@
 use crate::midi_host::{encode_msg, MidiMsg};
 use pulsepad_controller::HubClient;
 use pulsepad_core::Preset;
-use pulsepad_dsp::{AudioEngine, EngineCommand, EngineTelemetry, MidiEvent, Reclaimed};
+use pulsepad_dsp::{
+    AudioEngine, EngineCommand, EngineTelemetry, LayerState, Looper, LooperCommand,
+    LooperTelemetry, MidiEvent, Reclaimed, SumLimiter, Transport, LOOP_LAYERS,
+};
 use rtrb::{Consumer, Producer, RingBuffer};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub const PREFERRED_SAMPLE_RATE: u32 = 48_000;
@@ -263,6 +266,101 @@ impl OutputGain {
     }
 }
 
+const LOOP_QUEUE_CAP: usize = 64;
+/// Most loop frames copied into an export buffer per callback.
+const EXPORT_FRAMES_PER_CALLBACK: usize = 4 * MAX_BLOCK;
+
+/// Latest looper telemetry, written by the audio thread and read by the UI. Fields are
+/// stored separately, so a read can mix two consecutive blocks; fine for display.
+#[derive(Default)]
+pub struct LoopShared {
+    /// transport, 4 layer states, beats per bar, flags (bit 0 metronome, bit 1 clock).
+    packed: AtomicU64,
+    bpm: AtomicU32,
+    beat_pos: AtomicU32,
+    bars: AtomicU32,
+}
+
+fn transport_code(t: Transport) -> u64 {
+    match t {
+        Transport::Idle => 0,
+        Transport::CountIn => 1,
+        Transport::Recording => 2,
+        Transport::Playing => 3,
+        Transport::Stopped => 4,
+    }
+}
+
+fn transport_of(c: u64) -> Transport {
+    match c {
+        1 => Transport::CountIn,
+        2 => Transport::Recording,
+        3 => Transport::Playing,
+        4 => Transport::Stopped,
+        _ => Transport::Idle,
+    }
+}
+
+fn layer_code(s: LayerState) -> u64 {
+    match s {
+        LayerState::Empty => 0,
+        LayerState::Armed => 1,
+        LayerState::Recording => 2,
+        LayerState::Playing => 3,
+        LayerState::Muted => 4,
+    }
+}
+
+fn layer_of(c: u64) -> LayerState {
+    match c {
+        1 => LayerState::Armed,
+        2 => LayerState::Recording,
+        3 => LayerState::Playing,
+        4 => LayerState::Muted,
+        _ => LayerState::Empty,
+    }
+}
+
+impl LoopShared {
+    fn store(&self, t: &LooperTelemetry) {
+        let mut p = transport_code(t.transport);
+        for (k, s) in t.layers.iter().enumerate() {
+            p |= layer_code(*s) << (8 * (k + 1));
+        }
+        p |= (t.beats_per_bar as u64) << 40;
+        p |= (t.metronome as u64 | (t.clock_on as u64) << 1) << 48;
+        self.packed.store(p, Ordering::Relaxed);
+        self.bpm.store(t.bpm.to_bits(), Ordering::Relaxed);
+        self.beat_pos.store(t.beat_pos.to_bits(), Ordering::Relaxed);
+        self.bars.store(t.bars as u32, Ordering::Relaxed);
+    }
+
+    pub fn get(&self) -> LooperTelemetry {
+        let p = self.packed.load(Ordering::Relaxed);
+        let byte = |i: u32| (p >> (8 * i)) & 0xFF;
+        LooperTelemetry {
+            transport: transport_of(byte(0)),
+            layers: std::array::from_fn(|k| layer_of(byte(k as u32 + 1))),
+            beats_per_bar: byte(5) as u8,
+            metronome: byte(6) & 1 != 0,
+            clock_on: byte(6) & 2 != 0,
+            bpm: f32::from_bits(self.bpm.load(Ordering::Relaxed)),
+            beat_pos: f32::from_bits(self.beat_pos.load(Ordering::Relaxed)),
+            bars: self.bars.load(Ordering::Relaxed) as u16,
+        }
+    }
+}
+
+const _: () = assert!(LOOP_LAYERS == 4, "LoopShared packs four layers");
+
+/// A loop export buffer passed to the audio thread and back. `data` is interleaved stereo
+/// and already sized (its `len`) by the sender; the audio thread never resizes it.
+pub struct ExportBuf {
+    pub data: Vec<f32>,
+    /// Frames filled; 0 when there was no loop to export.
+    pub frames: usize,
+}
+
 /// Non-audio-thread ends of an engine instance, owned by the app.
 pub struct EngineHandles {
     pub sample_rate: u32,
@@ -272,6 +370,12 @@ pub struct EngineHandles {
     pub telemetry_rx: Consumer<EngineTelemetry>,
     pub meters: Arc<Meters>,
     pub feed: WorkerFeed,
+    pub loop_tx: Producer<LooperCommand>,
+    pub loop_state: Arc<LoopShared>,
+    /// Send an [`ExportBuf`] to fill with the loop mix ...
+    pub export_tx: Producer<ExportBuf>,
+    /// ... and receive it back filled.
+    pub export_rx: Consumer<ExportBuf>,
 }
 
 /// Ends consumed by the worker thread (MIDI out, reclaim/drop, FFT forwarding).
@@ -294,6 +398,19 @@ pub struct AudioCore {
     midi_tx: Producer<MidiMsg>,
     telemetry_tx: Producer<EngineTelemetry>,
     meters: Arc<Meters>,
+    looper: Looper,
+    limiter: SumLimiter,
+    loop_l: Vec<f32>,
+    loop_r: Vec<f32>,
+    loop_rx: Consumer<LooperCommand>,
+    loop_state: Arc<LoopShared>,
+    /// Mute-button gain reached at the end of the last block.
+    mute_gain: f32,
+    export_in: Consumer<ExportBuf>,
+    export_out: Producer<ExportBuf>,
+    export: Option<ExportBuf>,
+    export_pos: usize,
+    export_done: bool,
 }
 
 const _: fn() = || {
@@ -320,6 +437,12 @@ pub fn build_engine(
     let (telemetry_tx, telemetry_rx) = RingBuffer::<EngineTelemetry>::new(TELEMETRY_QUEUE_CAP);
     let meters = Arc::new(Meters::default());
     let gain = Arc::new(OutputGain::default());
+    let mut looper = Looper::new(sample_rate as f32);
+    let loop_state = Arc::new(LoopShared::default());
+    loop_state.store(&looper.process(&[], &[], &mut [], &mut []));
+    let (loop_tx, loop_rx) = RingBuffer::<LooperCommand>::new(LOOP_QUEUE_CAP);
+    let (export_tx, export_in) = RingBuffer::<ExportBuf>::new(1);
+    let (export_out, export_rx) = RingBuffer::<ExportBuf>::new(1);
     let core = AudioCore {
         gain: gain.clone(),
         applied_gain: 1.0,
@@ -331,6 +454,18 @@ pub fn build_engine(
         midi_tx,
         telemetry_tx,
         meters: meters.clone(),
+        looper,
+        limiter: SumLimiter::new(sample_rate as f32),
+        loop_l: vec![0.0; MAX_BLOCK],
+        loop_r: vec![0.0; MAX_BLOCK],
+        loop_rx,
+        loop_state: loop_state.clone(),
+        mute_gain: 1.0,
+        export_in,
+        export_out,
+        export: None,
+        export_pos: 0,
+        export_done: false,
     };
     let handles = EngineHandles {
         sample_rate,
@@ -343,20 +478,34 @@ pub fn build_engine(
             reclaim_rx,
             fft_rx,
         },
+        loop_tx,
+        loop_state,
+        export_tx,
+        export_rx,
     };
     (core, handles)
 }
 
 impl AudioCore {
-    /// Fill `out` (interleaved, `channels` per frame) with engine audio. Allocation-free.
+    /// Output latency in frames; the looper shifts recordings earlier by this much.
+    pub fn set_latency_frames(&mut self, frames: u32) {
+        self.looper.set_latency_frames(frames);
+    }
+
+    /// Fill `out` (interleaved, `channels` per frame) with engine audio plus loop playback.
+    /// Allocation-free. Order: engine, looper, live + loop, master gain, sum limiter, Mute.
     /// Stereo: L,R; mono: (L+R)/2; wider: L,R then silence. Non-finite samples become 0.
     pub fn render(&mut self, out: &mut [f32], channels: usize) {
         let ch = channels.max(1);
         let frames = out.len() / ch;
         let snap = self.client.snapshot();
+        while let Ok(c) = self.loop_rx.pop() {
+            self.looper.command(c);
+        }
         let mut done = 0;
         while done < frames {
             let n = (frames - done).min(MAX_BLOCK);
+            self.engine.set_host_tempo(self.looper.tempo());
             let t = self.engine.process_block(
                 &snap,
                 &mut self.l[..n],
@@ -367,6 +516,17 @@ impl AudioCore {
                 let _ = self.midi_tx.push(encode_msg(ev)); // full queue: drop
             }
             let _ = self.telemetry_tx.push(t);
+            let lt = self.looper.process(
+                &self.l[..n],
+                &self.r[..n],
+                &mut self.loop_l[..n],
+                &mut self.loop_r[..n],
+            );
+            self.loop_state.store(&lt);
+            // The Mute button silences everything (the loop keeps running).
+            let (m0, m1) = (self.mute_gain, if t.output.mute_led { 0.0 } else { 1.0 });
+            self.mute_gain = m1;
+            let mstep = (m1 - m0) / n.max(1) as f32;
             let (mut pl, mut pr) = (0.0f32, 0.0f32);
             // Master level, ramped across the block from the last applied value.
             let (g0, g1) = (self.applied_gain, self.gain.get());
@@ -374,18 +534,13 @@ impl AudioCore {
             let step = (g1 - g0) / n.max(1) as f32;
             for i in 0..n {
                 let g = g0 + step * (i + 1) as f32;
-                self.l[i] *= g;
-                self.r[i] *= g;
-                let l = if self.l[i].is_finite() {
-                    self.l[i]
-                } else {
-                    0.0
-                };
-                let r = if self.r[i].is_finite() {
-                    self.r[i]
-                } else {
-                    0.0
-                };
+                let m = m0 + mstep * (i + 1) as f32;
+                // The limiter passes in-range input untouched and zeroes non-finite input.
+                let (l, r) = self.limiter.process(
+                    (self.l[i] + self.loop_l[i]) * g,
+                    (self.r[i] + self.loop_r[i]) * g,
+                );
+                let (l, r) = (l * m, r * m);
                 pl = pl.max(l.abs());
                 pr = pr.max(r.abs());
                 let frame = &mut out[(done + i) * ch..(done + i + 1) * ch];
@@ -402,6 +557,45 @@ impl AudioCore {
             done += n;
         }
         out[frames * ch..].iter_mut().for_each(|s| *s = 0.0);
+        self.pump_export();
+    }
+
+    /// Copy the next slice of the loop mix into the pending export buffer; send it back
+    /// when the loop end (or the buffer end) is reached. Allocation-free.
+    fn pump_export(&mut self) {
+        if self.export.is_none() {
+            match self.export_in.pop() {
+                Ok(b) => {
+                    self.export = Some(b);
+                    self.export_pos = 0;
+                    self.export_done = false;
+                }
+                Err(_) => return,
+            }
+        }
+        let Some(buf) = self.export.as_mut() else {
+            return;
+        };
+        if !self.export_done {
+            let at = (2 * self.export_pos).min(buf.data.len());
+            let n = self.looper.copy_mix(
+                self.export_pos,
+                EXPORT_FRAMES_PER_CALLBACK,
+                &mut buf.data[at..],
+            );
+            self.export_pos += n;
+            if n == 0 || self.export_pos >= self.looper.loop_frames() {
+                buf.frames = self.export_pos;
+                self.export_done = true;
+            }
+        }
+        if self.export_done {
+            if let Some(buf) = self.export.take() {
+                if let Err(rtrb::PushError::Full(buf)) = self.export_out.push(buf) {
+                    self.export = Some(buf); // the app has not taken the last one: retry
+                }
+            }
+        }
     }
 }
 
@@ -683,6 +877,18 @@ mod cpal_backend {
             }
         }
 
+        /// Frames between this callback and its audio reaching the device; one buffer when
+        /// the backend reports no usable timestamp. At most one second.
+        fn latency_frames(info: &cpal::OutputCallbackInfo, sr: u32, buffer: usize) -> u32 {
+            let ts = info.timestamp();
+            ts.playback
+                .duration_since(&ts.callback)
+                .map(|d| (d.as_secs_f64() * sr as f64).round() as u32)
+                .filter(|&f| f > 0)
+                .unwrap_or(buffer as u32)
+                .min(sr)
+        }
+
         fn build_stream(
             device: &cpal::Device,
             choice: &StreamChoice,
@@ -711,10 +917,14 @@ mod cpal_backend {
             errors: ErrorFlag,
         ) -> Result<Stream, String> {
             let ch = config.channels as usize;
+            let sr = config.sample_rate;
             device
                 .build_output_stream::<f32, _, _>(
                     config,
-                    move |data: &mut [f32], _| core.render(data, ch),
+                    move |data: &mut [f32], info: &cpal::OutputCallbackInfo| {
+                        core.set_latency_frames(Self::latency_frames(info, sr, data.len() / ch));
+                        core.render(data, ch)
+                    },
                     move |e| errors.report(Self::error_code(&e)),
                     None,
                 )
@@ -732,11 +942,13 @@ mod cpal_backend {
             T: SizedSample + FromSample<f32> + Send + 'static,
         {
             let ch = config.channels as usize;
+            let sr = config.sample_rate;
             let mut scratch = vec![0.0f32; 4096 * ch];
             device
                 .build_output_stream::<T, _, _>(
                     config,
-                    move |data: &mut [T], _| {
+                    move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
+                        core.set_latency_frames(Self::latency_frames(info, sr, data.len() / ch));
                         let mut off = 0;
                         while off < data.len() {
                             let k = ((data.len() - off).min(scratch.len()) / ch) * ch;
@@ -951,5 +1163,302 @@ mod tests {
         m.push(0.5, 0.05);
         assert_eq!(m.take(), (0.5, 0.1));
         assert_eq!(m.take(), (0.0, 0.0));
+    }
+}
+
+#[cfg(test)]
+mod loop_tests {
+    use super::*;
+    use crate::alloc_guard::{ALLOCS, COUNTING};
+    use pulsepad_controller::{mock::MockDriver, ControllerHub};
+    use pulsepad_core::{ControlId, ControllerSnapshot};
+    use pulsepad_dsp::{
+        factory_presets, LayerState, LooperCommand, Transport, LIMIT, MAX_LOOP_SECONDS,
+    };
+    use std::time::{Duration, Instant};
+
+    const SR: u32 = 48_000;
+    /// One render call (one callback); divides BAR exactly.
+    const CHUNK: usize = 480;
+    /// One 4/4 bar at 120 BPM.
+    const BAR: usize = 96_000;
+    /// A synth pad (held note) in presets 01 and 05.
+    const SYNTH_PAD: usize = 4;
+
+    struct Rig {
+        core: AudioCore,
+        h: EngineHandles,
+        hubs: Vec<Arc<ControllerHub>>,
+    }
+
+    fn client(snap: ControllerSnapshot) -> (Arc<ControllerHub>, HubClient) {
+        let hub = ControllerHub::new_for_test(MockDriver::new_dualsense().with_snapshot(snap));
+        let c = hub.subscribe();
+        let t = Instant::now();
+        while c.snapshot() != snap {
+            assert!(t.elapsed() < Duration::from_secs(5), "hub never polled");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        (hub, c)
+    }
+
+    fn idle_snap() -> ControllerSnapshot {
+        ControllerSnapshot {
+            connected: true,
+            ..Default::default()
+        }
+    }
+
+    fn rig(preset_index: usize) -> Rig {
+        let (hub, c) = client(idle_snap());
+        let (core, h) = build_engine(SR, c, &factory_presets()[preset_index]);
+        Rig {
+            core,
+            h,
+            hubs: vec![hub],
+        }
+    }
+
+    impl Rig {
+        /// Render `frames` stereo frames in CHUNK callbacks; returns interleaved output.
+        fn render(&mut self, frames: usize) -> Vec<f32> {
+            let mut out = vec![0.0; 2 * frames];
+            for c in out.chunks_mut(2 * CHUNK) {
+                self.core.render(c, 2);
+            }
+            while self.h.telemetry_rx.pop().is_ok() {}
+            out
+        }
+        fn cmd(&mut self, c: LooperCommand) {
+            self.h.loop_tx.push(c).unwrap();
+        }
+        fn pad(&mut self, down: bool) {
+            let _ = self.h.cmd_tx.push(EngineCommand::Audition {
+                pad: SYNTH_PAD,
+                down,
+            });
+        }
+        /// Hold (or release) all four synth pads: a loud chord.
+        fn chord(&mut self, down: bool) {
+            for pad in SYNTH_PAD..SYNTH_PAD + 4 {
+                let _ = self.h.cmd_tx.push(EngineCommand::Audition { pad, down });
+            }
+        }
+        /// 120 BPM, no click; count-in, then one bar with a synth pad held; loop closed.
+        fn record_one_bar(&mut self) {
+            self.cmd(LooperCommand::SetBpm(120.0));
+            self.cmd(LooperCommand::SetMetronome(false));
+            self.pad(true);
+            self.cmd(LooperCommand::Record);
+            self.render(2 * BAR);
+            self.cmd(LooperCommand::Record);
+            self.render(CHUNK);
+            self.pad(false);
+            let t = self.h.loop_state.get();
+            assert_eq!((t.transport, t.bars), (Transport::Playing, 1));
+        }
+    }
+
+    fn rms_db(x: &[f32]) -> f32 {
+        let ms = x.iter().map(|v| v * v).sum::<f32>() / x.len().max(1) as f32;
+        10.0 * ms.max(1e-20).log10()
+    }
+
+    #[test]
+    fn loop_plays_back_through_render() {
+        let mut r = rig(0);
+        r.record_one_bar();
+        r.render(4 * SR as usize); // live tail gone
+        let out = r.render(BAR);
+        assert!(rms_db(&out) > -40.0, "loop playback {} dB", rms_db(&out));
+    }
+
+    #[test]
+    fn render_without_a_loop_is_unchanged() {
+        let mut r = rig(0);
+        let (_hub, c) = client(idle_snap());
+        let (fft_tx, _fft_rx) = RingBuffer::<f32>::new(FFT_RING_CAP);
+        let mut bare = AudioEngine::new(SR as f32, fft_tx);
+        let _ = bare.load_preset(factory_presets()[0].clone());
+        let mut bare_cmd = bare.command_producer().unwrap();
+        let snap = c.snapshot();
+        let (mut l, mut rr) = (vec![0.0; CHUNK], vec![0.0; CHUNK]);
+        let mut midi = vec![MidiEvent::AllNotesOff { ch: 0 }; MIDI_BLOCK_CAP];
+        r.pad(true);
+        let _ = bare_cmd.push(EngineCommand::Audition {
+            pad: SYNTH_PAD,
+            down: true,
+        });
+        let mut loud = 0.0f32;
+        for block in 0..400 {
+            if block == 200 {
+                r.pad(false);
+                let _ = bare_cmd.push(EngineCommand::Audition {
+                    pad: SYNTH_PAD,
+                    down: false,
+                });
+            }
+            let out = r.render(CHUNK);
+            bare.process_block(&snap, &mut l, &mut rr, &mut midi);
+            for i in 0..CHUNK {
+                assert_eq!((out[2 * i], out[2 * i + 1]), (l[i], rr[i]), "block {block}");
+                loud = loud.max(l[i].abs());
+            }
+        }
+        assert!(loud > 0.01, "the comparison heard something");
+    }
+
+    fn note_ons(r: &mut Rig) -> usize {
+        let mut n = 0;
+        while let Ok(m) = r.h.feed.midi_rx.pop() {
+            if m.len == 3 && m.bytes[0] & 0xF0 == 0x90 && m.bytes[2] > 0 {
+                n += 1;
+            }
+        }
+        n
+    }
+
+    #[test]
+    fn loop_clock_drives_engine_tempo() {
+        let mut r = rig(4);
+        assert!(factory_presets()[4].name.starts_with("05"));
+        r.pad(true);
+        r.render(SR as usize / 2);
+        note_ons(&mut r);
+        let mut count = |r: &mut Rig| {
+            let mut n = 0;
+            for _ in 0..(6 * SR as usize / CHUNK) {
+                r.render(CHUNK);
+                n += note_ons(r);
+            }
+            n
+        };
+        let before = count(&mut r) as f32;
+        r.cmd(LooperCommand::SetMetronome(false));
+        r.cmd(LooperCommand::Record); // clock on at the looper's 80 BPM
+        r.render(SR as usize / 2);
+        note_ons(&mut r);
+        let after = count(&mut r) as f32;
+        assert!(before > 10.0, "arp ran: {before}");
+        let ratio = before / after;
+        assert!((ratio - 125.0 / 80.0).abs() < 0.1, "{before} vs {after}");
+    }
+
+    #[test]
+    fn mute_silences_loop_but_keeps_position() {
+        let mut r = rig(0);
+        r.record_one_bar();
+        r.render(SR as usize);
+        let mut muted = idle_snap();
+        muted.set_button(ControlId::Mute, true);
+        let (hub, c) = client(muted);
+        r.hubs.push(hub);
+        r.core.client = c;
+        r.render(SR as usize / 2);
+        let a = r.h.loop_state.get();
+        let out = r.render(SR as usize / 4);
+        let b = r.h.loop_state.get();
+        assert!(out.iter().all(|&x| x == 0.0), "muted output is silent");
+        assert_eq!(b.transport, Transport::Playing);
+        let moved = (b.beat_pos - a.beat_pos).rem_euclid(4.0);
+        assert!((moved - 0.5).abs() < 0.02, "loop kept running: {moved}");
+    }
+
+    #[test]
+    fn four_layers_plus_live_never_exceed_the_limit() {
+        let mut r = rig(0);
+        let mut peak = 0.0f32;
+        let mut watch = |out: Vec<f32>| {
+            for x in out {
+                assert!(x.abs() <= LIMIT, "{x}");
+                peak = peak.max(x.abs());
+            }
+        };
+        r.chord(true);
+        r.record_one_bar();
+        r.chord(true);
+        for _ in 0..3 {
+            r.cmd(LooperCommand::Record);
+            watch(r.render(2 * BAR + CHUNK));
+        }
+        let t = r.h.loop_state.get();
+        assert!(t.layers.iter().all(|s| *s == LayerState::Playing), "{t:?}");
+        watch(r.render(2 * BAR));
+        assert!(peak > 0.5, "loud enough to need limiting: {peak}");
+    }
+
+    fn export_buf() -> ExportBuf {
+        ExportBuf {
+            data: vec![0.0; 2 * (MAX_LOOP_SECONDS * SR as f32).ceil() as usize],
+            frames: 99,
+        }
+    }
+
+    #[test]
+    fn export_fills_the_buffer_across_callbacks() {
+        let mut r = rig(0);
+        r.h.export_tx.push(export_buf()).unwrap();
+        r.render(CHUNK);
+        let empty = r.h.export_rx.pop().expect("answered at once");
+        assert_eq!(empty.frames, 0);
+        r.record_one_bar();
+        r.h.export_tx.push(empty).unwrap();
+        let mut callbacks = 0;
+        let done = loop {
+            r.render(CHUNK);
+            callbacks += 1;
+            if let Ok(b) = r.h.export_rx.pop() {
+                break b;
+            }
+            assert!(callbacks < 100, "export never finished");
+        };
+        assert!(callbacks > 1, "spread across callbacks");
+        assert_eq!(done.frames, BAR);
+        assert!(done.data[..2 * BAR].iter().any(|&x| x.abs() > 1e-3));
+    }
+
+    #[test]
+    fn a_new_core_starts_with_an_empty_loop() {
+        let mut r = rig(0);
+        r.record_one_bar();
+        let fresh = rig(0);
+        let t = fresh.h.loop_state.get();
+        assert_eq!(t.transport, Transport::Idle);
+        assert_eq!(t.layers, [LayerState::Empty; 4]);
+    }
+
+    #[test]
+    fn loop_render_never_allocates() {
+        let mut r = rig(0);
+        r.cmd(LooperCommand::SetBpm(120.0));
+        let mut out = vec![0.0f32; 2 * CHUNK];
+        let mut buf = Some(export_buf());
+        let cmds = [
+            LooperCommand::Record,
+            LooperCommand::SetMetronome(true),
+            LooperCommand::Record,
+            LooperCommand::Record,
+            LooperCommand::PlayStop,
+            LooperCommand::Undo,
+            LooperCommand::Clear,
+        ];
+        COUNTING.with(|c| c.set(true));
+        r.pad(true);
+        for i in 0..1_000 {
+            if i % 130 == 0 {
+                let _ = r.h.loop_tx.push(cmds[(i / 130) % cmds.len()]);
+            }
+            if i == 500 {
+                let _ = r.h.export_tx.push(buf.take().unwrap());
+            }
+            r.core.render(&mut out, 2);
+            while r.h.telemetry_rx.pop().is_ok() {}
+            if let Ok(b) = r.h.export_rx.pop() {
+                buf = Some(b);
+            }
+        }
+        COUNTING.with(|c| c.set(false));
+        assert_eq!(ALLOCS.with(|a| a.get()), 0, "render allocated/freed");
+        assert!(buf.is_some(), "export came back");
     }
 }
