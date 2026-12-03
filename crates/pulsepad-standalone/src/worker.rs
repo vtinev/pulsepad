@@ -4,7 +4,7 @@
 use crate::audio_host::WorkerFeed;
 use crate::midi_host::{MidiSink, SinkFactory};
 use rtrb::Producer;
-use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -55,9 +55,12 @@ impl Worker {
     /// Replace (or clear) the sink. The *outgoing* sink receives All Notes Off on all 16
     /// channels first. The factory runs on this thread; if it fails the sink is cleared and
     /// the error text is stored in the status.
+    /// With no outgoing sink, MIDI still queued is kept for the new one (startup).
     pub fn set_sink(&mut self, factory: Option<SinkFactory>) {
-        self.pump();
-        self.send_all_notes_off();
+        if self.sink.is_some() {
+            self.pump();
+            self.send_all_notes_off();
+        }
         match factory {
             None => {
                 self.sink = None;
@@ -107,6 +110,40 @@ impl Worker {
     }
 }
 
+impl Worker {
+    /// Wait up to `wait` for a message, apply it and every message already queued behind it,
+    /// then pump. Applying the whole backlog first means a sink sent right after a feed is in
+    /// place before that feed's first MIDI is drained. Returns false to stop.
+    fn step(&mut self, rx: &Receiver<Msg>, wait: Duration) -> bool {
+        match rx.recv_timeout(wait) {
+            Ok(m) => {
+                if !self.apply(m) {
+                    return false;
+                }
+                while let Ok(m) = rx.try_recv() {
+                    if !self.apply(m) {
+                        return false;
+                    }
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => return false,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        self.pump();
+        true
+    }
+
+    fn apply(&mut self, m: Msg) -> bool {
+        match m {
+            Msg::Attach(f) => self.attach(f),
+            Msg::SetSink(f) => self.set_sink(f),
+            Msg::AllNotesOff => self.send_all_notes_off(),
+            Msg::Stop => return false,
+        }
+        true
+    }
+}
+
 enum Msg {
     Attach(WorkerFeed),
     SetSink(Option<SinkFactory>),
@@ -128,16 +165,7 @@ impl WorkerHandle {
             .name("pulsepad-worker".into())
             .spawn(move || {
                 let mut w = Worker::new(fft_out, status);
-                loop {
-                    match rx.recv_timeout(Duration::from_millis(1)) {
-                        Ok(Msg::Attach(f)) => w.attach(f),
-                        Ok(Msg::SetSink(f)) => w.set_sink(f),
-                        Ok(Msg::AllNotesOff) => w.send_all_notes_off(),
-                        Ok(Msg::Stop) | Err(RecvTimeoutError::Disconnected) => break,
-                        Err(RecvTimeoutError::Timeout) => {}
-                    }
-                    w.pump();
-                }
+                while w.step(&rx, Duration::from_millis(1)) {}
                 w.shutdown();
             })
             .expect("spawn pulsepad-worker");
@@ -205,6 +233,34 @@ mod tests {
                 "missing CC123 on ch {ch}: {g:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_sink_queued_behind_the_feed_gets_the_first_notes() {
+        // Startup sends Attach then SetSink; MIDI rendered in between must not be dropped.
+        let log = Log::default();
+        let (mut tx, rx_midi) = RingBuffer::new(8);
+        let f = WorkerFeed {
+            midi_rx: rx_midi,
+            ..feed()
+        };
+        let (mtx, mrx) = mpsc::channel();
+        mtx.send(Msg::Attach(f)).unwrap();
+        tx.push(crate::midi_host::MidiMsg {
+            bytes: [0x90, 60, 100],
+            len: 3,
+        })
+        .unwrap();
+        mtx.send(Msg::SetSink(Some(factory(&log)))).unwrap();
+        let mut w = worker();
+        for _ in 0..3 {
+            w.step(&mrx, Duration::from_millis(1));
+        }
+        assert!(
+            log.lock().unwrap().iter().any(|m| m[..] == [0x90, 60, 100]),
+            "{:?}",
+            log.lock().unwrap()
+        );
     }
 
     #[test]
