@@ -96,6 +96,9 @@ pub struct EngineTelemetry {
     pub pad_mask: u8,
     pub panic_triggered: bool,
     pub output: OutputCommand,
+    /// The Mute button has the app's audio off (unlike `output.mute_led`, not set by a
+    /// silent MIDI-bridge preset).
+    pub user_muted: bool,
 }
 
 fn finite_or(v: f32, d: f32) -> f32 {
@@ -707,6 +710,7 @@ impl AudioEngine {
             voice_mask: self.synth.voice_mask(),
             pad_mask: now | self.router.arp_pads(),
             panic_triggered: frame.panic_triggered,
+            user_muted: self.user_mute,
             output: OutputCommand {
                 left_trigger: self.preset.l2_trigger,
                 right_trigger: self.preset.r2_trigger,

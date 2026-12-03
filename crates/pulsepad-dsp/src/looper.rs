@@ -78,6 +78,9 @@ pub struct Looper {
     state: [LayerState; LOOP_LAYERS],
     /// Playback read offset per layer (frames): recordings play this much earlier.
     shift: [i64; LOOP_LAYERS],
+    /// Frames of each layer written by its take; the rest plays silent (a stopped-early
+    /// overdub must not replay an older take still in the buffer).
+    written: [usize; LOOP_LAYERS],
     transport: Transport,
     /// Where a cancelled count-in returns to.
     prior: Transport,
@@ -120,6 +123,7 @@ impl Looper {
             layers: std::array::from_fn(|_| vec![0.0; 2 * cap].into_boxed_slice()),
             state: [LayerState::Empty; LOOP_LAYERS],
             shift: [0; LOOP_LAYERS],
+            written: [0; LOOP_LAYERS],
             transport: Transport::Idle,
             prior: Transport::Idle,
             bpm: 80.0,
@@ -232,7 +236,7 @@ impl Looper {
             Transport::Recording => self.request_stop(),
             Transport::Playing => {
                 if let Some(k) = self.find(LayerState::Recording) {
-                    self.close_overdub(k);
+                    self.close_overdub(k, self.pos);
                 } else if let Some(k) = self.find(LayerState::Armed) {
                     self.state[k] = LayerState::Empty;
                 } else if let Some(k) = self.free_layer() {
@@ -249,7 +253,7 @@ impl Looper {
             Transport::Recording => self.request_stop(),
             Transport::Playing => {
                 if let Some(k) = self.find(LayerState::Recording) {
-                    self.close_overdub(k);
+                    self.close_overdub(k, self.pos);
                 }
                 if let Some(k) = self.find(LayerState::Armed) {
                     self.state[k] = LayerState::Empty;
@@ -315,12 +319,33 @@ impl Looper {
         self.transport = Transport::Playing;
         self.pos = self.rec_len.saturating_sub(len) % len.max(1);
         self.stop_at = None;
+        self.written[0] = len;
         self.smooth_seam(0);
     }
 
-    fn close_overdub(&mut self, k: usize) {
+    /// Close overdub `k` after `frames` frames of its pass (a whole pass: `loop_len`).
+    fn close_overdub(&mut self, k: usize, frames: usize) {
         self.state[k] = LayerState::Playing;
-        self.smooth_seam(k);
+        let len = self.loop_len;
+        self.written[k] = frames.min(len);
+        if self.written[k] >= len {
+            self.smooth_seam(k);
+        } else {
+            self.fade_tail(k);
+        }
+    }
+
+    /// Fade the last few ms of a partial take to silence, so its end does not click.
+    fn fade_tail(&mut self, k: usize) {
+        let end = self.written[k];
+        let f = ((SEAM_S * self.sr) as usize).min(end);
+        let buf = &mut self.layers[k];
+        for j in 0..f {
+            let w = (f - j) as f32 / (f + 1) as f32;
+            let i = 2 * (end - f + j);
+            buf[i] *= w;
+            buf[i + 1] *= w;
+        }
     }
 
     /// Ease the last few ms of layer `k` toward its first frame, so the wrap does not click.
@@ -344,7 +369,11 @@ impl Looper {
         let (mut l, mut r) = (0.0, 0.0);
         for k in 0..LOOP_LAYERS {
             if self.state[k] == LayerState::Playing {
-                let i = 2 * (at as i64 + self.shift[k]).rem_euclid(len) as usize;
+                let at = (at as i64 + self.shift[k]).rem_euclid(len) as usize;
+                if at >= self.written[k] {
+                    continue;
+                }
+                let i = 2 * at;
                 l += self.layers[k][i];
                 r += self.layers[k][i + 1];
             }
@@ -400,7 +429,7 @@ impl Looper {
                     if self.pos >= self.loop_len {
                         self.pos = 0;
                         if let Some(k) = self.find(LayerState::Recording) {
-                            self.close_overdub(k);
+                            self.close_overdub(k, self.loop_len);
                         } else if let Some(k) = self.find(LayerState::Armed) {
                             self.state[k] = LayerState::Recording;
                             self.shift[k] = self.current_shift();
@@ -714,6 +743,29 @@ mod tests {
         let (_, t) = silent(&mut l, 256);
         assert_eq!((t.transport, t.bars), (Transport::Idle, 0));
         assert_eq!(l.loop_frames(), 0);
+    }
+
+    /// Regression: an overdub stopped part-way replayed an undone take after the stop point.
+    #[test]
+    fn an_overdub_stopped_early_never_replays_an_undone_take() {
+        let mut l = looper();
+        l.command(LooperCommand::SetMetronome(false));
+        first_layer(&mut l, 1, 0.25);
+        overdub(&mut l, 0.5);
+        l.command(LooperCommand::Undo);
+        let lf = l.loop_frames();
+        l.command(LooperCommand::Record);
+        let (_, t) = silent(&mut l, 256);
+        let pos = (t.beat_pos as f64 * 24_000.0).round() as usize;
+        silent(&mut l, (lf - pos % lf) % lf);
+        silent(&mut l, lf / 2);
+        l.command(LooperCommand::Record); // stop the overdub halfway
+        let (_, t) = silent(&mut l, 256);
+        assert_eq!(t.layers[1], LayerState::Playing);
+        let m = mix(&l);
+        for i in (lf / 2 + 2_000)..(lf - 2_000) {
+            assert!((m[2 * i] - 0.25).abs() < 1e-6, "frame {i}: {}", m[2 * i]);
+        }
     }
 
     #[test]

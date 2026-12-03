@@ -524,7 +524,7 @@ impl AudioCore {
             );
             self.loop_state.store(&lt);
             // The Mute button silences everything (the loop keeps running).
-            let (m0, m1) = (self.mute_gain, if t.output.mute_led { 0.0 } else { 1.0 });
+            let (m0, m1) = (self.mute_gain, if t.user_muted { 0.0 } else { 1.0 });
             self.mute_gain = m1;
             let mstep = (m1 - m0) / n.max(1) as f32;
             let (mut pl, mut pr) = (0.0f32, 0.0f32);
@@ -1342,6 +1342,23 @@ mod loop_tests {
         assert!(before > 10.0, "arp ran: {before}");
         let ratio = before / after;
         assert!((ratio - 125.0 / 80.0).abs() < 0.1, "{before} vs {after}");
+    }
+
+    /// Regression: the MIDI-bridge preset (no internal sound) also silenced loop playback.
+    #[test]
+    fn loops_keep_playing_on_the_midi_bridge_preset() {
+        let mut r = rig(0);
+        r.record_one_bar();
+        let bridge = factory_presets()[6].clone();
+        assert!(bridge.mute_internal_audio);
+        let _ = r.h.cmd_tx.push(EngineCommand::LoadPreset(Box::new(bridge)));
+        r.render(4 * SR as usize);
+        let out = r.render(BAR);
+        assert!(
+            rms_db(&out) > -40.0,
+            "loop on preset 07: {} dB",
+            rms_db(&out)
+        );
     }
 
     #[test]
