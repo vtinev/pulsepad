@@ -1,8 +1,8 @@
-//! Seven curated factory presets and the user-preset store (`.ron` files).
+//! Twelve curated factory presets and the user-preset store (`.ron` files).
 use pulsepad_core::{
-    default_pad, ControlId, ControlShape, CurveKind, FilterMode, FilterParams, FxParams,
-    HapticMode, ModSlot, ModSource, ModTarget, PadConfig, PadRole, Preset, ScaleKind, SynthParams,
-    TriggerProfile, MOD_SLOT_COUNT, PAD_COUNT,
+    default_pad, ControlId, ControlShape, CurveKind, DelaySync, FilterMode, FilterParams, FxParams,
+    HapticMode, KitKind, ModSlot, ModSource, ModTarget, PadConfig, PadRole, Preset, ScaleKind,
+    SynthParams, TriggerProfile, MOD_SLOT_COUNT, PAD_COUNT,
 };
 use std::fs;
 use std::io;
@@ -47,7 +47,7 @@ fn gyro_shapes() -> Vec<(ControlId, ControlShape)> {
 const S: PadRole = PadRole::Sampler;
 const Y: PadRole = PadRole::Synth;
 
-/// The 7 bundled presets, in spec order (`01` ..`07`).
+/// The 12 bundled presets, in order (`01` .. `12`).
 pub fn factory_presets() -> Vec<Preset> {
     use ModSource as Src;
     use ModTarget as Tgt;
@@ -411,6 +411,252 @@ pub fn factory_presets() -> Vec<Preset> {
             ]),
             pads: (0..PAD_COUNT).map(default_pad).collect(),
             lightbar_rgb: [0, 200, 255],
+            ..base.clone()
+        },
+        // 08 Dusty lo-fi drums on all eight pads.
+        Preset {
+            name: "08 · Lo-Fi Kit".into(),
+            root_note: 36,
+            scale: ScaleKind::Chromatic,
+            kit: KitKind::LoFi,
+            haptics: HapticMode::PadHits,
+            filter: FilterParams {
+                cutoff_hz: 6_000.0,
+                resonance: 0.1,
+                drive: 0.15,
+                ..FilterParams::default()
+            },
+            fx: FxParams {
+                tape: 0.35,
+                delay_time_s: 0.3,
+                delay_feedback: 0.3,
+                delay_wet: 0.1,
+                reverb_wet: 0.15,
+                ..FxParams::default()
+            },
+            // Drum targets on the shared layout; L2 warps the tape.
+            mod_slots: slots(&[
+                (Src::L2, Tgt::Tape, 0.65),
+                (Src::R2, Tgt::Bitcrush, 0.8),
+                (Src::Shake, Tgt::Stutter, 1.0),
+                (Src::Touch1X, Tgt::SamplerPitch, 0.6),
+                (Src::Touch1Y, Tgt::SamplerStart, 0.4),
+                (Src::GyroPitch, Tgt::SamplerPitch, 0.4),
+                (Src::GyroRoll, Tgt::Pan, 0.8),
+                (Src::RightStickX, Tgt::SamplerPitch, 0.5),
+                (Src::RightStickY, Tgt::SamplerStart, 0.5),
+                (Src::LeftStickX, Tgt::DelayWet, 0.7),
+                (Src::LeftStickY, Tgt::ReverbWet, 0.7),
+            ]),
+            control_shapes: gyro_shapes(),
+            pads: pads([36, 37, 38, 39, 40, 41, 42, 43], [S; 8]),
+            lightbar_rgb: [200, 120, 80],
+            ..base.clone()
+        },
+        // 09 Electric-piano 9th chords with a dotted-eighth echo; the lo-fi set shares D.
+        Preset {
+            name: "09 · Lo-Fi Keys".into(),
+            root_note: 50,
+            scale: ScaleKind::Chord9th,
+            octave_shift: true,
+            synth: SynthParams {
+                wave_morph: 2.6,
+                attack_s: 0.02,
+                decay_s: 0.8,
+                sustain: 0.5,
+                release_s: 1.0,
+                sub_level: 0.0,
+                unison_detune_cents: 5.0,
+                volume: 0.7,
+                ..SynthParams::default()
+            },
+            filter: FilterParams {
+                cutoff_hz: 3_000.0,
+                resonance: 0.15,
+                drive: 0.15,
+                ..FilterParams::default()
+            },
+            fx: FxParams {
+                tape: 0.3,
+                delay_sync: DelaySync::DottedEighth,
+                delay_feedback: 0.35,
+                delay_wet: 0.2,
+                reverb_wet: 0.25,
+                ..FxParams::default()
+            },
+            // Shared layout; L2 warps the tape. The echo is tempo-synced, so the touchpad
+            // sets its amount and repeats instead of its time.
+            mod_slots: slots(&[
+                (Src::L2, Tgt::Tape, 0.7),
+                (Src::R2, Tgt::Volume, 0.6),
+                (Src::R2, Tgt::FilterCutoff, 0.4),
+                (Src::GyroPitch, Tgt::FilterCutoff, 0.5),
+                (Src::GyroRoll, Tgt::Pan, 0.8),
+                (Src::Shake, Tgt::Stutter, 1.0),
+                (Src::RightStickX, Tgt::Pitch, 0.17),
+                (Src::RightStickY, Tgt::Vibrato, 1.0),
+                (Src::LeftStickX, Tgt::DelayWet, 0.6),
+                (Src::LeftStickY, Tgt::ReverbWet, 0.6),
+                (Src::Touch1X, Tgt::DelayWet, 0.7),
+                (Src::Touch1Y, Tgt::DelayFeedback, 0.6),
+            ]),
+            control_shapes: gyro_shapes(),
+            pads: pads([0; PAD_COUNT], [Y; 8]),
+            lightbar_rgb: [240, 170, 90],
+            ..base.clone()
+        },
+        // 10 Round sine bass with sub, D Dorian.
+        Preset {
+            name: "10 · Lo-Fi Bass".into(),
+            root_note: 38,
+            scale: ScaleKind::Dorian,
+            octave_shift: true,
+            synth: SynthParams {
+                wave_morph: 2.0,
+                attack_s: 0.005,
+                decay_s: 0.3,
+                sustain: 0.7,
+                release_s: 0.15,
+                sub_level: 0.5,
+                unison_detune_cents: 0.0,
+                volume: 0.55,
+                ..SynthParams::default()
+            },
+            filter: FilterParams {
+                cutoff_hz: 900.0,
+                resonance: 0.2,
+                drive: 0.5,
+                ..FilterParams::default()
+            },
+            fx: FxParams {
+                tape: 0.2,
+                delay_time_s: 0.3,
+                delay_feedback: 0.25,
+                delay_wet: 0.08,
+                reverb_wet: 0.08,
+                ..FxParams::default()
+            },
+            // Shared layout; L2 opens the filter.
+            mod_slots: slots(&[
+                (Src::L2, Tgt::FilterCutoff, 1.0),
+                (Src::R2, Tgt::Volume, 0.6),
+                (Src::R2, Tgt::FilterCutoff, 0.4),
+                (Src::GyroPitch, Tgt::FilterCutoff, 0.5),
+                (Src::GyroRoll, Tgt::Pan, 0.8),
+                (Src::Shake, Tgt::Stutter, 1.0),
+                (Src::RightStickX, Tgt::Pitch, 0.17),
+                (Src::RightStickY, Tgt::Vibrato, 1.0),
+                (Src::LeftStickX, Tgt::DelayWet, 1.0),
+                (Src::LeftStickY, Tgt::ReverbWet, 1.0),
+                (Src::Touch1X, Tgt::DelayTime, 0.5),
+                (Src::Touch1Y, Tgt::DelayFeedback, 0.5),
+            ]),
+            control_shapes: gyro_shapes(),
+            pads: pads([38, 40, 41, 43, 45, 47, 48, 50], [Y; 8]),
+            lightbar_rgb: [180, 90, 40],
+            ..base.clone()
+        },
+        // 11 Mellow pulse / sine lead, D Dorian; right stick up = vibrato.
+        Preset {
+            name: "11 · Lo-Fi Lead".into(),
+            root_note: 62,
+            scale: ScaleKind::Dorian,
+            octave_shift: true,
+            synth: SynthParams {
+                wave_morph: 1.6,
+                attack_s: 0.03,
+                decay_s: 0.4,
+                sustain: 0.6,
+                release_s: 0.4,
+                sub_level: 0.0,
+                unison_detune_cents: 6.0,
+                volume: 0.65,
+                ..SynthParams::default()
+            },
+            filter: FilterParams {
+                cutoff_hz: 2_500.0,
+                resonance: 0.2,
+                ..FilterParams::default()
+            },
+            fx: FxParams {
+                tape: 0.15,
+                delay_time_s: 0.35,
+                delay_feedback: 0.35,
+                delay_wet: 0.15,
+                reverb_wet: 0.2,
+                ..FxParams::default()
+            },
+            // Shared layout; L2 swells reverb and echo.
+            mod_slots: slots(&[
+                (Src::L2, Tgt::ReverbWet, 0.7),
+                (Src::L2, Tgt::DelayWet, 0.4),
+                (Src::R2, Tgt::Volume, 0.6),
+                (Src::R2, Tgt::FilterCutoff, 0.4),
+                (Src::GyroPitch, Tgt::FilterCutoff, 0.5),
+                (Src::GyroRoll, Tgt::Pan, 0.8),
+                (Src::Shake, Tgt::Stutter, 1.0),
+                (Src::RightStickX, Tgt::Pitch, 0.17),
+                (Src::RightStickY, Tgt::Vibrato, 1.0),
+                (Src::LeftStickX, Tgt::DelayWet, 0.7),
+                (Src::LeftStickY, Tgt::ReverbWet, 0.7),
+                // Touch X: more and longer echoes; Y: more repeats.
+                (Src::Touch1X, Tgt::DelayWet, 0.8),
+                (Src::Touch1X, Tgt::DelayTime, 0.3),
+                (Src::Touch1Y, Tgt::DelayFeedback, 0.6),
+            ]),
+            control_shapes: gyro_shapes(),
+            pads: pads([62, 64, 65, 67, 69, 71, 72, 74], [Y; 8]),
+            lightbar_rgb: [255, 200, 120],
+            ..base.clone()
+        },
+        // 12 FM electric piano in C Phrygian: face buttons C, Db, Eb, F; D-pad G, Ab, Bb, C.
+        Preset {
+            name: "12 · Right Place Keys".into(),
+            root_note: 60,
+            scale: ScaleKind::Phrygian,
+            octave_shift: true,
+            synth: SynthParams {
+                wave_morph: 2.8,
+                attack_s: 0.005,
+                decay_s: 0.5,
+                sustain: 0.4,
+                release_s: 0.6,
+                sub_level: 0.0,
+                unison_detune_cents: 4.0,
+                volume: 0.7,
+                ..SynthParams::default()
+            },
+            filter: FilterParams {
+                cutoff_hz: 4_000.0,
+                resonance: 0.15,
+                ..FilterParams::default()
+            },
+            fx: FxParams {
+                tape: 0.15,
+                delay_sync: DelaySync::Eighth,
+                delay_feedback: 0.3,
+                delay_wet: 0.12,
+                reverb_wet: 0.2,
+                ..FxParams::default()
+            },
+            // Shared layout; L2 warps the tape. Synced echo: touchpad = amount / repeats.
+            mod_slots: slots(&[
+                (Src::L2, Tgt::Tape, 0.8),
+                (Src::R2, Tgt::Volume, 0.6),
+                (Src::R2, Tgt::FilterCutoff, 0.4),
+                (Src::GyroPitch, Tgt::FilterCutoff, 0.5),
+                (Src::GyroRoll, Tgt::Pan, 0.8),
+                (Src::Shake, Tgt::Stutter, 1.0),
+                (Src::RightStickX, Tgt::Pitch, 0.17),
+                (Src::RightStickY, Tgt::Vibrato, 1.0),
+                (Src::LeftStickX, Tgt::DelayWet, 0.7),
+                (Src::LeftStickY, Tgt::ReverbWet, 0.7),
+                (Src::Touch1X, Tgt::DelayWet, 0.7),
+                (Src::Touch1Y, Tgt::DelayFeedback, 0.6),
+            ]),
+            control_shapes: gyro_shapes(),
+            pads: pads([60, 61, 63, 65, 67, 68, 70, 72], [Y; 8]),
+            lightbar_rgb: [90, 200, 170],
             ..base
         },
     ]
@@ -676,6 +922,48 @@ mod tests {
         span.values().fold(0.0, |m, (lo, hi)| m.max(hi - lo))
     }
 
+    fn by_name(prefix: &str) -> Preset {
+        factory_presets()
+            .into_iter()
+            .find(|p| p.name.starts_with(prefix))
+            .unwrap_or_else(|| panic!("no preset {prefix}"))
+    }
+
+    #[test]
+    fn lofi_presets_share_a_key() {
+        let (keys, bass, lead) = (by_name("09"), by_name("10"), by_name("11"));
+        assert_eq!(keys.root_note % 12, bass.root_note % 12);
+        assert_eq!(lead.root_note % 12, bass.root_note % 12);
+        assert!(bass.root_note + 12 <= lead.root_note);
+    }
+
+    #[test]
+    fn lofi_kit_uses_the_lofi_kit_on_all_pads() {
+        let p = by_name("08");
+        assert_eq!(p.kit, pulsepad_core::KitKind::LoFi);
+        assert_eq!(p.pads.len(), PAD_COUNT);
+        assert!(p.pads.iter().all(|c| c.role == PadRole::Sampler));
+        assert!(p.fx.tape > 0.0);
+    }
+
+    #[test]
+    fn right_place_keys_plays_c_phrygian() {
+        use crate::scale::QuantScale;
+        let p = by_name("12");
+        let q = QuantScale::from(p.scale);
+        let notes: std::collections::BTreeSet<u8> = p
+            .pads
+            .iter()
+            .map(|c| q.snap(p.root_note, c.midi_note))
+            .collect();
+        assert_eq!(
+            notes.into_iter().collect::<Vec<_>>(),
+            [60, 61, 63, 65, 67, 68, 70, 72]
+        );
+        assert!(p.synth.wave_morph >= 2.5, "FM electric piano");
+        assert!(p.octave_shift);
+    }
+
     #[test]
     fn every_analog_control_is_audible_in_every_factory_preset() {
         let dead: Vec<String> = std::thread::scope(|sc| {
@@ -721,10 +1009,13 @@ mod tests {
     #[test]
     fn factory_presets_contain_7_distinct_presets_and_preset_07_is_silent_midi_bridge() {
         let presets = factory_presets();
-        assert_eq!(presets.len(), 7);
+        assert_eq!(presets.len(), 12);
         assert!(presets[6].name.contains("MIDI Bridge"));
         assert!(presets[6].mute_internal_audio);
-        assert!(presets[..6].iter().all(|p| !p.mute_internal_audio));
+        assert!(presets
+            .iter()
+            .enumerate()
+            .all(|(i, p)| i == 6 || !p.mute_internal_audio));
     }
 
     #[test]
@@ -741,10 +1032,15 @@ mod tests {
                 "05 · Acid Mono + 909",
                 "06 · Astral Poly Pad",
                 "07 · Pure DAW MIDI Bridge",
+                "08 · Lo-Fi Kit",
+                "09 · Lo-Fi Keys",
+                "10 · Lo-Fi Bass",
+                "11 · Lo-Fi Lead",
+                "12 · Right Place Keys",
             ]
         );
         for (i, p) in presets.iter().enumerate() {
-            assert!(p.name.starts_with(&format!("0{} · ", i + 1)));
+            assert!(p.name.starts_with(&format!("{:02} · ", i + 1)));
             assert!(p.has_valid_lengths(), "{}", p.name);
             let s = ron::to_string(p).unwrap();
             assert_eq!(&ron::from_str::<Preset>(&s).unwrap(), p, "{}", p.name);
@@ -754,8 +1050,8 @@ mod tests {
                 p.name
             );
         }
-        for i in 0..7 {
-            for j in i + 1..7 {
+        for i in 0..presets.len() {
+            for j in i + 1..presets.len() {
                 assert_ne!(presets[i], presets[j]);
             }
         }

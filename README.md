@@ -133,6 +133,29 @@ its own notes on top of PulsePad. Choose "none" under Audio/MIDI to turn MIDI of
 note on / off; the Options + Create chord and the UI Panic button send note-offs and CC123.
 Not produced: 14-bit CCs, channel pressure, CLAP note expressions.
 
+## Factory presets
+
+| Preset | Sound |
+| --- | --- |
+| 01 · Obsidian Reese + Foley | Dark minor bass on the D-pad, foley / kit samples on the face buttons |
+| 02 · Warm Lo-Fi Chords + Kit | FM electric-piano 9th chords and a drum kit |
+| 03 · Gyro Theremin & Drone | Held drone; touchpad and tilt play pitch and filter |
+| 04 · Glitch Breakbeat Mangler | Eight drum pads; shake stutters, touch crushes |
+| 05 · Acid Mono + 909 | Arpeggiated squelchy bass; left stick sweeps the filter |
+| 06 · Astral Poly Pad | Slow 7th-chord pad; L2 swells the reverb |
+| 07 · Pure DAW MIDI Bridge | No internal sound: every control sends MIDI |
+| 08 · Lo-Fi Kit | Dusty lo-fi drums with tape; L2 warps the tape |
+| 09 · Lo-Fi Keys | Electric-piano 9th chords in D with a dotted-eighth echo |
+| 10 · Lo-Fi Bass | Round sine bass with sub, D Dorian |
+| 11 · Lo-Fi Lead | Mellow pulse lead, D Dorian; right stick up adds vibrato |
+| 12 · Right Place Keys | FM electric piano, C Phrygian across the eight pads |
+
+Presets 09, 10 and 11 share a key, so they fit together with the 08 kit in one lo-fi track.
+Melodic presets share one layout: R2 = louder and brighter, L2 = the
+preset's signature move, tilt = brightness and pan (with a dead zone around level), shake =
+stutter, right stick = pitch bend / vibrato, left stick = delay / reverb amount, touchpad = a
+delay pair, L1 / R1 = octave down / up.
+
 ## Controller buttons
 
 | Button | Action |
